@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 1 — Event log + replay
-- Last chunk: 1.4 StartRun (`internal/store → StartRun`, `DBTX` interface)
-- Next chunk: 1.5 Step + replay (then 1.6 non-determinism, 1.7 finish run, 1.8 demo + crash test)
+- Last chunk: 1.5 Step + replay (`internal/engine → Resume, Step`) + hand-driven demo (`cmd/demo`)
+- Next chunk: 1.6 non-determinism check (then 1.7 finish run, 1.8 worker + crash test)
 
 ## Topics we covered
 ### Big picture
@@ -50,7 +50,17 @@
 - **Pool vs transaction** — pool: made once by `pgxpool.New`, many connections, lives until the engine stops. Transaction: made by `pool.Begin()`, borrows ONE connection, holds it until Commit/Rollback, then returns it (one waiter assigned to your table for the meal)
 - **StartRun** — run row + event #1 "RunStarted" in one transaction, returns the run id (tracking number). Crash before Commit → neither exists — `internal/store → StartRun`
 - **Lost reply → duplicate run** — StartRun commits run 42 but the reply is lost; the shop retries and gets run 43 for the SAME order → two refund runs. Nothing in our DB links "order 123" to run 42 yet. Fix: idempotency key (stage 2 idea, applied to starting runs)
+- **Idempotency key** — unique per INTENDED ACTION, not per attempt: the shop makes the key once ("refund order 123") and sends the SAME key on every retry. A UNIQUE column on runs makes the retry clash, and the engine returns the existing run 42 instead of creating 43. Stripe uses the same idea (Idempotency-Key header)
+- **`defer tx.Rollback` after a Commit** — Rollback on an already-committed tx does nothing (pgx knows it's closed). So: success → Commit, then the deferred Rollback is a no-op; early return → the deferred Rollback really rolls back and frees the connection
 - **Leaked transaction** — a bug returns without Commit/Rollback: the process is alive, so the connection is NOT cut and Postgres frees nothing. Each leak holds a connection forever; after 8 the pool is empty and the engine freezes without crashing. `defer tx.Rollback` guarantees the connection always comes back
+- **Step + replay** — agent code always re-runs from the top; `Step(run, "name", work)` checks the diary by POSITION (Nth Step call ↔ Nth saved step): saved → return saved result, `work` not called; not saved → run `work`, save result as event lastSeq+1. Failed work is not saved → retried next execution — `internal/engine → Step`
+- **Resume** — every execution loads the diary from Postgres first, never from memory; that's why a different process can pick the run up — `internal/engine → Resume`
+- **Process vs thread vs goroutine** — process = a running program with its own memory (each `go run` = new process = new worker in the demo); thread = runs inside a process, shares its memory; goroutine = Go's even lighter version, many per thread. Durability only needs: the new worker shares NOTHING with the old one except Postgres
+- **PID (process id)** — real number the OS gives each running program at start (`os.Getpid()`); unique among running processes, reused later. Different PIDs in the demo prove different processes
+- **Recipe vs diary** — WHAT to do = agent code written by a developer (the recipe, same for every run of that agent); the diary only says what's DONE. Zero step events = fresh run → every Step runs live. Which code to run comes from `runs.agent` ("refund"); demo calls refundAgent directly, later a lookup table "refund" → function
+- **Existence = done** — there is no "done" column: a StepCompleted event is written only AFTER the work finished, so a row existing means done, no row means not done. `type` filters step events, `seq` orders them
+- **Ambiguous failure (timeout)** — "Stripe said no" is a clear answer; a timeout means we DON'T KNOW if it happened. Step saves nothing on error, so the next execution retries → possible 2nd refund. Fix: idempotency key sent to Stripe (stage 2)
+- **Demo CLI** — `go run ./cmd/demo start` / `run <id> --crash-after refund` / `run <id>`: each command is a separate process (= separate worker); watch `runs`/`events` in DBeaver (db/user/pass: engine) — `cmd/demo/main.go`
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, not Stripe's refund. Side effects outside Postgres need a different fix (stage 2)
 
 ## Why we chose this
@@ -63,12 +73,16 @@
 - **Optimistic concurrency instead of locking first (pessimistic)** — clashes are rare, so don't pay for a lock on every write. Downside: losers already DID the step (paid LLM call, or a Stripe refund!) before their save is refused. When clashes are frequent or the step is costly, lock first — but a lock held by a dead worker blocks forever → leases (stage 3). Final design: lease + seq check as safety net.
 - **Caller opens/commits the transaction instead of AppendEvent committing its own** — if AppendEvent committed by itself, StartRun's run row and event #1 would be two separate saves: crash between them → a run with no first page. The caller is the only one who knows which writes belong together.
 - **One `AppendEvent` taking an interface instead of two functions (pool / tx versions)** — two copies of the INSERT + conflict check drift apart: fix a bug in one, forget the other.
+- **Match saved steps by position instead of by name** — the same step name can run several times (a loop of `send_email` to 3 customers). By name, "is send_email saved?" is already yes after the 1st → the 3rd customer never gets an email (or gets the 1st one's result). Position says exactly which call it is; the name is kept only as a sanity check (1.6).
+- **Status = existence of an event instead of a `status` column (pending → done)** — a status column needs two writes per step and edits rows (breaks append-only); a crash between them leaves a "pending" row nobody can interpret.
 - **Docker Postgres for tests instead of mocks** — the engine's correctness depends on real Postgres behavior (transactions, constraints); a mock would hide exactly the bugs we care about.
 
 ## Code to know
 - `internal/db/db.go → Connect` — makes the (empty) pool, pings to prove Postgres is reachable, closes the pool and returns an error if not.
 - `internal/db/migrate.go → applyOne` — runs one SQL file and writes "done" in the same transaction: both happen or neither.
 - `internal/store/runs.go → StartRun` — opens a tx from the pool, inserts the run, passes `tx` to AppendEvent for event #1, commits both together.
+- `internal/engine/step.go → Resume` — loads the diary: keeps StepCompleted events in order (`saved`) and remembers `lastSeq`. Runs nothing.
+- `internal/engine/step.go → Step` — call #i: if `i < len(saved)` return saved[i]'s result without calling work; else run work and save it as event lastSeq+1. Failed work saves nothing.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
@@ -77,7 +91,9 @@
 - (2026-12-06) **DB down mid-run** — the unsaved step is not lost forever: not saved = didn't happen, replay re-runs it. Dangerous only for side effects (Stripe). — ✅ answered correctly 2026-12-06 (1/2)
 - (2026-12-06, again 2026-12-07) **`down` vs `down -v`** — `-v` deletes the volume = all data (run 42 gone; on next start Migrate recreates EMPTY tables). To keep data use `down` or `stop`; to test an engine restart you don't touch Docker at all.
 
-- (2026-12-07) **Lost reply → duplicate start** — a retried "start run" just creates a second run (run 43) for the same order; nothing deduplicates it yet → two refunds. Needs an idempotency key.
+- (2026-12-07, again later 2026-12-07) **Lost reply → duplicate start** — with TODAY's StartRun, 4 attempts = 4 runs = 4 refunds; nothing deduplicates. Fix: idempotency key, and the shop must send the SAME key on every retry of that request.
+- (2026-12-07) **Position vs name matching** — a step name can repeat (loop); matching by name makes the 3rd `send_email` look done after the 1st was saved. Position identifies the exact call.
+- (2026-12-07) **Failed step saves nothing** — on error Step returns without writing an event (it does NOT save the error); the next execution retries the step.
 - (2026-12-07) **Leaked transaction ≠ crash** — no crash = connection stays open, Postgres frees nothing; leaks drain the pool until the engine freezes. `defer tx.Rollback` prevents it.
 
 ## Interview lines
@@ -85,4 +101,5 @@
 - **"What happens if the DB dies mid-run?"** — Anything not committed to Postgres is treated as not done; on recovery, replay re-runs that step. That's safe for pure steps, and for side effects like payments we add idempotency keys.
 - **"Optimistic vs pessimistic concurrency?"** — Optimistic: don't lock, detect the clash on write (we use a unique key on (run_id, seq)); cheap when clashes are rare. Pessimistic: lock first; better when clashes are frequent or wasted work is expensive, but needs expiry (leases) so a dead holder can't block forever.
 - **"Why `defer tx.Rollback()` right after `Begin`?"** — It guarantees every exit path either commits or rolls back. Without it, an early return leaves the transaction open on a live connection; Postgres won't free it, so leaks drain the pool and the service freezes without ever crashing.
+- **"Why is a timeout worse than an error?"** — An error is an answer; a timeout is not: the other side may or may not have done the work. Retrying risks doing it twice, not retrying risks never doing it — so side-effecting calls need an idempotency key that makes the retry safe.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.

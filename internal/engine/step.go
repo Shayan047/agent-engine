@@ -1,0 +1,92 @@
+// Package engine runs agent code durably: each finished step is saved, and a
+// re-execution after a crash answers already-finished steps from the diary.
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/Shayan047/agent-engine/internal/store"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Run is ONE execution of an agent's code for a run. After a crash, a new
+// Run is made for the same run id; it starts from the top of the agent code.
+type Run struct {
+	pool    *pgxpool.Pool
+	ID      int64
+	saved   []store.Event // the run's StepCompleted events, in order
+	cursor  int           // how many Step calls this execution has made so far
+	lastSeq int           // highest event seq in the diary; next save is lastSeq+1
+}
+
+// stepPayload is what a StepCompleted event stores: which step, and its result.
+type stepPayload struct {
+	Name   string          `json:"name"`
+	Result json.RawMessage `json:"result"`
+}
+
+// Resume loads a run's diary so its agent code can be executed (again).
+func Resume(ctx context.Context, pool *pgxpool.Pool, runID int64) (*Run, error) {
+	history, err := store.LoadHistory(ctx, pool, runID)
+	if err != nil {
+		return nil, err
+	}
+	r := &Run{pool: pool, ID: runID}
+	for _, ev := range history {
+		if ev.Type == "StepCompleted" {
+			r.saved = append(r.saved, ev)
+		}
+		r.lastSeq = ev.Seq
+	}
+	return r, nil
+}
+
+// Step runs one step of the agent, or replays it from the diary.
+//
+// Matching is by position: the Nth Step call of this execution corresponds to
+// the Nth saved step. If it was saved, `work` is NOT called (no second LLM
+// call, no second Stripe refund) and the saved result is returned instead.
+//
+// (Go methods can't have type parameters, so this is a function taking r.)
+func Step[T any](ctx context.Context, r *Run, name string, work func(context.Context) (T, error)) (T, error) {
+	var zero T
+	i := r.cursor
+	r.cursor++
+
+	// Replay: this step already happened before the crash.
+	if i < len(r.saved) {
+		var p stepPayload
+		if err := json.Unmarshal(r.saved[i].Payload, &p); err != nil {
+			return zero, fmt.Errorf("engine: step %q: bad saved payload: %w", name, err)
+		}
+		var result T
+		if err := json.Unmarshal(p.Result, &result); err != nil {
+			return zero, fmt.Errorf("engine: step %q: decode saved result: %w", name, err)
+		}
+		return result, nil
+	}
+
+	// Live: do the work for real. If it fails, nothing is saved, so the
+	// next execution will try this step again.
+	result, err := work(ctx)
+	if err != nil {
+		return zero, err
+	}
+
+	// ⚠️ Stage 1 gap: a crash HERE (work done, not yet saved) means the work
+	// runs again on the next execution. Stage 2 closes this for side effects.
+	data, err := json.Marshal(result)
+	if err != nil {
+		return zero, fmt.Errorf("engine: step %q: encode result: %w", name, err)
+	}
+	seq := r.lastSeq + 1
+	// A single write, so the pool is enough (no transaction needed).
+	if err := store.AppendEvent(ctx, r.pool, r.ID, seq, "StepCompleted",
+		stepPayload{Name: name, Result: data}); err != nil {
+		return zero, err
+	}
+	r.lastSeq = seq
+	return result, nil
+}
