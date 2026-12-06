@@ -1,9 +1,30 @@
 // Command engine is the entry point for the durable execution engine.
-// For now it only proves the module builds; real wiring arrives in stage 1.
 package main
 
-import "fmt"
+import (
+	"context"
+	"log"
+	"os"
+
+	"github.com/Shayan047/agent-engine/internal/db"
+)
 
 func main() {
-	fmt.Println("agent-engine: nothing to run yet")
+	ctx := context.Background()
+
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		url = db.DefaultURL
+	}
+
+	pool, err := db.Connect(ctx, url)
+	if err != nil {
+		log.Fatal(err) // no database = nothing to do; stop now
+	}
+	defer pool.Close()
+
+	if err := db.Migrate(ctx, pool); err != nil {
+		log.Fatal(err)
+	}
+	log.Println("agent-engine: database ready")
 }

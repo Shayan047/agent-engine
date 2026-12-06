@@ -18,4 +18,4 @@ Connection string: `postgres://engine:engine@localhost:5432/engine?sslmode=disab
 ## Layout
 - `cmd/engine/` — the engine binary (`main` package)
 - `internal/` — engine code; Go forbids other modules from importing it
-- `migrations/` — SQL files that create the database tables
+- `internal/db/migrations/` — SQL files that create the database tables (embedded into the binary)

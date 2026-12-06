@@ -59,7 +59,8 @@ Ask 3 numbered questions:
 2. A **"what if"** that pushes me in a direction I wouldn't think of on my own: a crash at an awkward moment, two workers at once, a slow network, a retry, 100x the load.
 3. **Review** from an earlier chunk. Pick from Weak spots first.
 
-Mix question types: what-if failure, **why did we choose X instead of Y**, predict the output, find the bug in this code, explain it in 30 seconds like in an interview.
+Mix question types: what-if failure, **why did we choose X instead of Y**, predict what happens in a scenario, spot the flaw in a design, explain it in 30 seconds like in an interview.
+**Ask about concepts, never "what does this line of code do"**: the AI writes the code, so every question is a scenario or a choice whose answer is a concept.
 **Don't include answers.** Don't move on until I answer or say "skip".
 
 ### 6. Grade
@@ -88,7 +89,7 @@ Read `LEARNING.md`, tell me where we are in 2–3 lines, ask **2 warm-up review 
 
 ## End of every stage
 Before starting the next stage:
-- a **6-question mixed review** covering the whole project so far, including at least one "why did we choose X" and one code-reading question,
+- a **6-question mixed review** covering the whole project so far, including at least one "why did we choose X" and one "what breaks if we change this design" question,
 - a 5-line stage recap added to `LEARNING.md`,
 - an update to `README.md` saying what the system can now do and how to run it.
 
