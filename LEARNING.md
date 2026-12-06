@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 1 — Event log + replay
-- Last chunk: 1.3 AppendEvent + LoadHistory (`internal/store`)
-- Next chunk: 1.4 StartRun (stage 1 has 8 chunks: 1.4 StartRun, 1.5 Step+replay, 1.6 non-determinism, 1.7 finish run, 1.8 demo+crash test)
+- Last chunk: 1.4 StartRun (`internal/store → StartRun`, `DBTX` interface)
+- Next chunk: 1.5 Step + replay (then 1.6 non-determinism, 1.7 finish run, 1.8 demo + crash test)
 
 ## Topics we covered
 ### Big picture
@@ -44,6 +44,13 @@
 - **Optimistic concurrency** — no lock up front; the writer says "I'm writing #3", the `(run_id, seq)` key lets exactly one #3 win, the rest get `ErrConflict`. Google Docs (detect clash on save) vs library book (pessimistic lock) — `internal/store → AppendEvent`
 - **Goroutine** — a lightweight function running at the same time as the rest of the program (`go f()`). Test fakes 10 workers as 10 goroutines; the pool opens extra connections, so Postgres sees 10 separate writers — `internal/store/events_test.go`
 - **Flaky test** — a test whose result depends on timing/luck. We ran the race test 20× (200 racers): always 1 winner, 9 refused → the rule doesn't depend on who's fastest
+- **Single write vs pair** — one INSERT is already all-or-nothing on its own; a transaction only matters when 2+ writes must stick together
+- **`DBTX` interface** — "anything with `Exec`": the pool and a transaction both fit automatically. `AppendEvent(ctx, conn DBTX, ...)` just calls `conn.Exec`; whatever was passed in runs its own Exec (pool → saved now; tx → saved at Commit). No `if` inside — `internal/store/events.go → DBTX`
+- **The caller decides** — the code calling `AppendEvent` picks what goes in the `conn` slot: StartRun has a pair of writes → passes `tx`; a single step save → passes `pool`. Whoever opens the transaction also commits it — `internal/store/runs.go → StartRun`
+- **Pool vs transaction** — pool: made once by `pgxpool.New`, many connections, lives until the engine stops. Transaction: made by `pool.Begin()`, borrows ONE connection, holds it until Commit/Rollback, then returns it (one waiter assigned to your table for the meal)
+- **StartRun** — run row + event #1 "RunStarted" in one transaction, returns the run id (tracking number). Crash before Commit → neither exists — `internal/store → StartRun`
+- **Lost reply → duplicate run** — StartRun commits run 42 but the reply is lost; the shop retries and gets run 43 for the SAME order → two refund runs. Nothing in our DB links "order 123" to run 42 yet. Fix: idempotency key (stage 2 idea, applied to starting runs)
+- **Leaked transaction** — a bug returns without Commit/Rollback: the process is alive, so the connection is NOT cut and Postgres frees nothing. Each leak holds a connection forever; after 8 the pool is empty and the engine freezes without crashing. `defer tx.Rollback` guarantees the connection always comes back
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, not Stripe's refund. Side effects outside Postgres need a different fix (stage 2)
 
 ## Why we chose this
@@ -54,21 +61,28 @@
 - **Record applied migrations in a DB table instead of a file** — the record must describe the DB it lives in; a fresh DB has an empty record, so everything runs.
 - **Caller says the event number (`seq`) instead of the DB picking the next free one** — passing seq means "I'm writing based on the history I read". With DB-picked numbers every save succeeds: 5 workers → 5 refund events, nobody is told about the clash, and replay misaligns steps with results.
 - **Optimistic concurrency instead of locking first (pessimistic)** — clashes are rare, so don't pay for a lock on every write. Downside: losers already DID the step (paid LLM call, or a Stripe refund!) before their save is refused. When clashes are frequent or the step is costly, lock first — but a lock held by a dead worker blocks forever → leases (stage 3). Final design: lease + seq check as safety net.
+- **Caller opens/commits the transaction instead of AppendEvent committing its own** — if AppendEvent committed by itself, StartRun's run row and event #1 would be two separate saves: crash between them → a run with no first page. The caller is the only one who knows which writes belong together.
+- **One `AppendEvent` taking an interface instead of two functions (pool / tx versions)** — two copies of the INSERT + conflict check drift apart: fix a bug in one, forget the other.
 - **Docker Postgres for tests instead of mocks** — the engine's correctness depends on real Postgres behavior (transactions, constraints); a mock would hide exactly the bugs we care about.
 
 ## Code to know
 - `internal/db/db.go → Connect` — makes the (empty) pool, pings to prove Postgres is reachable, closes the pool and returns an error if not.
 - `internal/db/migrate.go → applyOne` — runs one SQL file and writes "done" in the same transaction: both happen or neither.
+- `internal/store/runs.go → StartRun` — opens a tx from the pool, inserts the run, passes `tx` to AppendEvent for event #1, commits both together.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
-- (2026-12-06) **Pool vs ping** — creating a pool does not connect; only the ping (or first query) does. Why ping at startup. Also: the pool has a MAX size (pgx: CPU cores, min 4 → 8 on this laptop); extra requests wait in line.
-- (2026-12-06) **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease).
+- (2026-12-06) **Pool vs ping** — creating a pool does not connect; only the ping (or first query) does. Why ping at startup. Also: the pool has a MAX size (pgx: CPU cores, min 4 → 8 on this laptop); extra requests wait in line. — ✅ max-size part answered correctly 2026-12-07 (1/2)
+- (2026-12-06) **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease). — ✅ answered correctly 2026-12-07 (1/2)
 - (2026-12-06) **DB down mid-run** — the unsaved step is not lost forever: not saved = didn't happen, replay re-runs it. Dangerous only for side effects (Stripe). — ✅ answered correctly 2026-12-06 (1/2)
-- (2026-12-06) **`down` vs `down -v`** — `-v` deletes the volume = all data.
+- (2026-12-06, again 2026-12-07) **`down` vs `down -v`** — `-v` deletes the volume = all data (run 42 gone; on next start Migrate recreates EMPTY tables). To keep data use `down` or `stop`; to test an engine restart you don't touch Docker at all.
+
+- (2026-12-07) **Lost reply → duplicate start** — a retried "start run" just creates a second run (run 43) for the same order; nothing deduplicates it yet → two refunds. Needs an idempotency key.
+- (2026-12-07) **Leaked transaction ≠ crash** — no crash = connection stays open, Postgres frees nothing; leaks drain the pool until the engine freezes. `defer tx.Rollback` prevents it.
 
 ## Interview lines
 - **"What is this project?"** — A durable execution engine for LLM agents: it records every completed step in Postgres, so a crashed run resumes from its last step instead of starting over, and tool calls like payments never run twice. Like a small Temporal, built from scratch in Go.
 - **"What happens if the DB dies mid-run?"** — Anything not committed to Postgres is treated as not done; on recovery, replay re-runs that step. That's safe for pure steps, and for side effects like payments we add idempotency keys.
 - **"Optimistic vs pessimistic concurrency?"** — Optimistic: don't lock, detect the clash on write (we use a unique key on (run_id, seq)); cheap when clashes are rare. Pessimistic: lock first; better when clashes are frequent or wasted work is expensive, but needs expiry (leases) so a dead holder can't block forever.
+- **"Why `defer tx.Rollback()` right after `Begin`?"** — It guarantees every exit path either commits or rolls back. Without it, an early return leaves the transaction open on a live connection; Postgres won't free it, so leaks drain the pool and the service freezes without ever crashing.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.

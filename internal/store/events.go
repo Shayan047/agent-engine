@@ -17,6 +17,14 @@ import (
 // run. The caller's view of the history is stale: it must stop, not retry blindly.
 var ErrConflict = errors.New("store: event seq already taken by another writer")
 
+// DBTX is "anything that can run a write": both *pgxpool.Pool and pgx.Tx
+// have this exact Exec method, so either can be passed in. The CALLER decides:
+// pass the pool for a single write (saved immediately), or a transaction when
+// this write must land together with others (saved at COMMIT).
+type DBTX interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
 // Event is one row of a run's append-only history.
 type Event struct {
 	RunID     int64
@@ -31,13 +39,13 @@ type Event struct {
 // The caller passes seq = (number of events it has read) + 1. That is
 // optimistic concurrency: no lock up front; if two writers both think
 // they're writing #3, the (run_id, seq) primary key lets exactly one win.
-func AppendEvent(ctx context.Context, pool *pgxpool.Pool, runID int64, seq int, typ string, payload any) error {
+func AppendEvent(ctx context.Context, conn DBTX, runID int64, seq int, typ string, payload any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("store: encode payload: %w", err)
 	}
 
-	_, err = pool.Exec(ctx,
+	_, err = conn.Exec(ctx,
 		`INSERT INTO events (run_id, seq, type, payload) VALUES ($1, $2, $3, $4)`,
 		runID, seq, typ, data)
 
