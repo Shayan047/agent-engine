@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 1 — Event log + replay
-- Last chunk: 1.2 Schema + migrate (`runs`, `events`, `schema_migrations`)
-- Next chunk: 1.3 AppendEvent + LoadHistory (1.4 was merged into it; stage 1 now has 8 chunks)
+- Last chunk: 1.3 AppendEvent + LoadHistory (`internal/store`)
+- Next chunk: 1.4 StartRun (stage 1 has 8 chunks: 1.4 StartRun, 1.5 Step+replay, 1.6 non-determinism, 1.7 finish run, 1.8 demo+crash test)
 
 ## Topics we covered
 ### Big picture
@@ -39,6 +39,11 @@
 - **Transaction** — all or nothing: every change lands at `Commit`, or none do. Uncommitted changes are invisible to other connections — `internal/db → applyOne`
 - **How Postgres knows we crashed** — our process dies → the OS closes its connection → Postgres sees an open transaction with no commit and discards it. Power/network loss: no hang-up, Postgres notices later via keepalive checks (can take minutes)
 - **Two engines migrate at once** — both CREATE TABLE in their own tx; Postgres makes the 2nd wait, then it fails ("already exists") and rolls back. Tables exist once, DB clean; the slower engine exits at startup and works on restart
+- **Event** — a record of something that ALREADY happened in a run, written after it finished (past tense: RunStarted, StepCompleted, RunCompleted). Not a request, not work in progress. A run's events = its diary; replay reads it from the top — `internal/store → AppendEvent / LoadHistory`
+- **Worker** — just a running copy of a program that runs agent code. Engine started 3 times = 3 workers. Loop: find unfinished run → run next steps → save an event after each. More workers = speed + survival; danger = two grab the same run (stage 3)
+- **Optimistic concurrency** — no lock up front; the writer says "I'm writing #3", the `(run_id, seq)` key lets exactly one #3 win, the rest get `ErrConflict`. Google Docs (detect clash on save) vs library book (pessimistic lock) — `internal/store → AppendEvent`
+- **Goroutine** — a lightweight function running at the same time as the rest of the program (`go f()`). Test fakes 10 workers as 10 goroutines; the pool opens extra connections, so Postgres sees 10 separate writers — `internal/store/events_test.go`
+- **Flaky test** — a test whose result depends on timing/luck. We ran the race test 20× (200 racers): always 1 winner, 9 refused → the rule doesn't depend on who's fastest
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, not Stripe's refund. Side effects outside Postgres need a different fix (stage 2)
 
 ## Why we chose this
@@ -47,18 +52,23 @@
 - **Append-only event rows instead of one `current_step` column we update** — replay needs each finished step's saved result (LLM's "approve", Stripe refund id), not just "we're at step 3". With an updated column, after a crash there are no saved answers to replay with, and no history to debug.
 - **Run a migration + record it in ONE transaction instead of two separate writes** — crash between them → tables exist but "001 done" missing → every restart re-runs 001 → "table already exists" → engine stuck forever.
 - **Record applied migrations in a DB table instead of a file** — the record must describe the DB it lives in; a fresh DB has an empty record, so everything runs.
+- **Caller says the event number (`seq`) instead of the DB picking the next free one** — passing seq means "I'm writing based on the history I read". With DB-picked numbers every save succeeds: 5 workers → 5 refund events, nobody is told about the clash, and replay misaligns steps with results.
+- **Optimistic concurrency instead of locking first (pessimistic)** — clashes are rare, so don't pay for a lock on every write. Downside: losers already DID the step (paid LLM call, or a Stripe refund!) before their save is refused. When clashes are frequent or the step is costly, lock first — but a lock held by a dead worker blocks forever → leases (stage 3). Final design: lease + seq check as safety net.
 - **Docker Postgres for tests instead of mocks** — the engine's correctness depends on real Postgres behavior (transactions, constraints); a mock would hide exactly the bugs we care about.
 
 ## Code to know
 - `internal/db/db.go → Connect` — makes the (empty) pool, pings to prove Postgres is reachable, closes the pool and returns an error if not.
 - `internal/db/migrate.go → applyOne` — runs one SQL file and writes "done" in the same transaction: both happen or neither.
+- `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
-- (2026-12-06) **Pool vs ping** — creating a pool does not connect; only the ping (or first query) does. Why ping at startup.
+- (2026-12-06) **Pool vs ping** — creating a pool does not connect; only the ping (or first query) does. Why ping at startup. Also: the pool has a MAX size (pgx: CPU cores, min 4 → 8 on this laptop); extra requests wait in line.
+- (2026-12-06) **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease).
 - (2026-12-06) **DB down mid-run** — the unsaved step is not lost forever: not saved = didn't happen, replay re-runs it. Dangerous only for side effects (Stripe). — ✅ answered correctly 2026-12-06 (1/2)
 - (2026-12-06) **`down` vs `down -v`** — `-v` deletes the volume = all data.
 
 ## Interview lines
 - **"What is this project?"** — A durable execution engine for LLM agents: it records every completed step in Postgres, so a crashed run resumes from its last step instead of starting over, and tool calls like payments never run twice. Like a small Temporal, built from scratch in Go.
 - **"What happens if the DB dies mid-run?"** — Anything not committed to Postgres is treated as not done; on recovery, replay re-runs that step. That's safe for pure steps, and for side effects like payments we add idempotency keys.
+- **"Optimistic vs pessimistic concurrency?"** — Optimistic: don't lock, detect the clash on write (we use a unique key on (run_id, seq)); cheap when clashes are rare. Pessimistic: lock first; better when clashes are frequent or wasted work is expensive, but needs expiry (leases) so a dead holder can't block forever.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.
