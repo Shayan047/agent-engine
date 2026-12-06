@@ -1,0 +1,10 @@
+# Build output
+/bin/
+*.exe
+*.test
+*.out
+
+# Local env / editor files
+.env
+.vscode/
+.idea/
