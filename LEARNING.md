@@ -2,9 +2,17 @@
 
 ## Where we are
 - Stage: 1 — Event log + replay
-- Last chunk: 1.8 worker loop (`internal/engine → RunWorker`, `Registry`) — all stage 1 chunks done
-- Next: end-of-stage-1 review (6 questions) + recap + README, then stage 2
+- Stage 1 complete (review done 2026-12-07); last chunk 1.8 worker loop
+- Next: stage 2 — list its chunks and wait for OK
 - Planned for stage 2: chunk 1 = idempotent StartRun (UNIQUE idempotency_key on runs; same key → return existing run), then the Stripe key (`run<id>-step<n>`); also the first chaos test (a test that kills a real worker process mid-run)
+
+## Stage recaps
+**Stage 1 — Event log + replay (done 2026-12-07)**
+1. Postgres holds every run (`runs`) and an append-only diary of finished steps (`events`, unique `(run_id, seq)`).
+2. `Step` replays by position: saved → return the saved result without redoing work; not saved → do it, then save. Name check stops changed code (`ErrNonDeterminism`).
+3. `Execute` finishes runs: completed / failed (permanent) / left running (temporary, retried); final event + status in one transaction.
+4. A polling worker finds unfinished runs by itself and resumes them after a real crash (Ctrl+C rehearsal).
+5. Known gaps: crash between a side effect and its save repeats it (stage 2), duplicate starts (stage 2), only one worker allowed (stage 3).
 
 ## Topics we covered
 ### Big picture
@@ -75,6 +83,8 @@
 - **Polling vs notifications** — a notification sent while the worker is down is lost → the run waits forever. Polling re-asks Postgres, so a restarted worker finds everything it missed. Storing notifications in a table just means polling that table instead. Real systems: notification as a fast "wake up" hint + polling as the safety net
 - **One worker = sequential** — runs handled one after another; 10,000 runs × 6s ≈ 16.7 hours for the last. More workers would help, but today they'd all grab the same runs (all see run 1 first) → every run executed many times → stage 3 leases
 - **`select` on channels** — wait for whichever comes first: `ctx.Done()` (told to stop) or `time.After` (timer) — `internal/engine → RunWorker`
+- **At-least-once vs at-most-once** — do work THEN save (ours): a crash in between repeats the work (double refund) = at-least-once. Save THEN do work: a crash in between skips it forever (refund never happens) = at-most-once. Neither is exactly-once; stage 2 makes at-least-once safe with idempotency keys (the repeat becomes harmless), which at-most-once can never fix
+- **Go map order is random** — looping over a map gives a different order each execution → replay hands saved results to the wrong customers, and the name check can't see it (all names are `send_email`). Loop over a sorted list, or read the list inside a Step
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, not Stripe's refund. Side effects outside Postgres need a different fix (stage 2)
 
 ## Why we chose this
@@ -114,13 +124,14 @@ Spaced repetition: each spot has a level and a due date. Correct when due → le
 Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L5 monthly (mastered, still asked). Never removed.
 
 **L0 (ask at the next quiz)**
+- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. `⚠️12-07`
 - **`down` vs `down -v`** — `-v` deletes the volume = all data (on next start Migrate recreates EMPTY tables). To keep data: `down` or `stop`; to test an engine restart, don't touch Docker at all. `⚠️12-06 ⚠️12-07`
-- **Lost reply → duplicate start** — with today's StartRun, 4 attempts = 4 runs = 4 refunds. Fix: idempotency key, and the shop sends the SAME key on every retry of that request. `⚠️12-07 ⚠️12-07`
-- **Position vs name matching** — a name lookup asks "is there a `send_email` row?" → YES for every call (it never says which one), so all 3 calls skip. A position counter moves one row per call, so call 3 finds no row and sends. `❌12-07 ⚠️12-07`
-- **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email`, the diary has `send_morning_email` → ErrNonDeterminism, run stops (nothing is sent). Fix: read the clock inside a Step. `⚠️12-07`
-- **What the loser does after ErrConflict** — deletes nothing (append-only; its save never landed): throws away its in-memory result, stops, reloads and follows the winner. Never re-saves as #4. The error can't undo its REAL-WORLD action (its Stripe refund). `⚠️12-07 ⚠️12-07`
+- **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email`, the diary has `send_morning_email` → ErrNonDeterminism, run stops (nothing is sent). Fix: read the clock inside a Step. Same with a Go map loop (random order): replay carol→alice→bob gives Carol Alice's saved result (no email), Alice Bob's, and Bob gets a 2nd email; the name check can't see it. Fix: sorted list. `⚠️12-07 ⚠️12-07`
 
 **L1 (due 2026-12-08)**
+- **What the loser does after ErrConflict** — deletes nothing (append-only; its save never landed): throws away its in-memory result, stops, reloads and follows the winner. Never re-saves as #4. The error can't undo its REAL-WORLD action (its Stripe refund). `⚠️12-07 ⚠️12-07 ✅12-07`
+- **Lost reply → duplicate start** — with today's StartRun, 4 attempts = 4 runs = 4 refunds. Fix: idempotency key, and the shop sends the SAME key on every retry of that request. `⚠️12-07 ⚠️12-07 ✅12-07`
+- **Position vs name matching** — a name lookup asks "is there a `send_email` row?" → YES for every call (it never says which one), so all 3 calls skip. A position counter moves one row per call, so call 3 finds no row and sends. `❌12-07 ⚠️12-07 ✅12-07`
 - **Pool vs ping** — creating a pool does not connect; only the ping (or first query) does, so we ping at startup. The pool has a MAX size (pgx: CPU cores, min 4 → 8 here); extra requests wait in line. `⚠️12-06 ⚠️12-07 ✅12-07`
 - **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease). `⚠️12-07 ✅12-07 ✅12-07`
 - **DB down mid-run** — not saved = didn't happen: the unsaved step re-runs on replay. Fine for an LLM call, dangerous for side effects (Stripe). `⚠️12-06 ✅12-06 ✅12-07`
@@ -136,4 +147,6 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 - **"What is non-determinism in durable execution?"** — Replay re-runs the agent code and feeds it saved answers, so the code must make the same steps in the same order every time. Clock reads, random numbers and code changes break that; we detect it by checking each replayed step's name and stop instead of guessing, and the fix is to put anything that varies inside a recorded step.
 - **"How do you handle failures in a long-running workflow?"** — Split them: temporary failures (timeouts, a service down) leave the run alive to be retried; permanent ones (code no longer matches history) mark it failed so it isn't retried forever. Because every finished step is saved, retrying is cheap: replay skips done work.
 - **"Why poll instead of using notifications?"** — A notification sent while the worker is down is gone; with polling the database table is the to-do list, so a restarted worker finds everything it missed. Production systems often combine both: a notification to wake up fast, polling as the safety net.
+- **"Walk me through a run (30s)."** — The caller's request becomes StartRun: a runs row plus a RunStarted event in one transaction, and the run id goes back. A worker polling for running runs calls Execute, which Resumes the run by loading its event history, then runs the agent code; each Step returns the saved result if that step is in history, otherwise does the work and appends an event. If the worker crashes, the next one replays from the history and continues at the first unsaved step; when the agent returns, FinishRun writes RunCompleted and the status in one transaction.
+- **"At-least-once or at-most-once?"** — We save after the work, so a crash in between repeats it: at-least-once. Saving first would risk never doing it: at-most-once. We pick at-least-once and make repeats harmless with idempotency keys, which gives effectively-exactly-once.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.
