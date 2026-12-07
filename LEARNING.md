@@ -2,9 +2,9 @@
 
 ## Where we are
 - Stage: 1 — Event log + replay
-- Last chunk: 1.7 finish run (`internal/engine → Execute`, `internal/store → FinishRun`)
-- Next chunk: 1.8 worker + crash test (last of stage 1 → then end-of-stage review)
-- Planned: stage 2 chunk 1 = idempotent StartRun (UNIQUE idempotency_key on runs; same key → return existing run), then the Stripe key (`run<id>-step<n>`)
+- Last chunk: 1.8 worker loop (`internal/engine → RunWorker`, `Registry`) — all stage 1 chunks done
+- Next: end-of-stage-1 review (6 questions) + recap + README, then stage 2
+- Planned for stage 2: chunk 1 = idempotent StartRun (UNIQUE idempotency_key on runs; same key → return existing run), then the Stripe key (`run<id>-step<n>`); also the first chaos test (a test that kills a real worker process mid-run)
 
 ## Topics we covered
 ### Big picture
@@ -69,6 +69,12 @@
 - **Read changing values inside a Step** — `hour := Step("read_clock", now)`: the first execution saves 11, replay returns 11 → same branch every time
 - **Execute / FinishRun** — the agent never finishes the run itself; it just returns. `Execute` looks at what it returned: nil → FinishRun "completed"; ErrNonDeterminism → FinishRun "failed"; other error → nothing (stays running, retried later). FinishRun = a NEW final event (#5 RunCompleted) + status update in ONE transaction. The last step's own event (#4 email) was saved earlier by Step, alone; a crash between them leaves #4 saved, no #5, status running → next Execute replays and finishes — `internal/engine → Execute`, `internal/store → FinishRun`
 - **Conditional update (compare-and-set)** — `UPDATE runs SET status='completed' WHERE id=1 AND status='running'`. The condition sits in the WHERE, so once the run is completed the row no longer matches → 0 rows changed (a plain `WHERE id=1` would match again and report 1 row). Even if two workers update at the same instant, Postgres makes the 2nd wait, then re-checks the WHERE on the new value → 0 rows. Always check RowsAffected: an UPDATE that changes nothing is NOT an error — `internal/store → FinishRun`
+- **Worker loop (polling)** — every pass: `ListRunning` (status = 'running') → look up each run's recipe in the Registry → Execute → wait 1s or stop. Keeps NOTHING in memory between passes, so a fresh worker after a crash knows exactly what to do. New runs picked up next pass; finished ones drop out; temporary failures retried next pass — `internal/engine → RunWorker`
+- **Registry** — map from agent name to agent code (`"refund"` → refund agent), like a Python dict of functions; recipes are compiled into the worker, `runs.agent` says which one — `internal/engine → Registry`, `cmd/engine/main.go`
+- **The worker program** — `go run ./cmd/engine` = the worker (2s fake steps); `go run ./cmd/demo start` = the shop. Ctrl+C on the worker = a real crash; restart → it finds the half-done run and replays. 🔴 shows for the first step not in the diary and all after it — regardless of the real world
+- **Polling vs notifications** — a notification sent while the worker is down is lost → the run waits forever. Polling re-asks Postgres, so a restarted worker finds everything it missed. Storing notifications in a table just means polling that table instead. Real systems: notification as a fast "wake up" hint + polling as the safety net
+- **One worker = sequential** — runs handled one after another; 10,000 runs × 6s ≈ 16.7 hours for the last. More workers would help, but today they'd all grab the same runs (all see run 1 first) → every run executed many times → stage 3 leases
+- **`select` on channels** — wait for whichever comes first: `ctx.Done()` (told to stop) or `time.After` (timer) — `internal/engine → RunWorker`
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, not Stripe's refund. Side effects outside Postgres need a different fix (stage 2)
 
 ## Why we chose this
@@ -86,6 +92,9 @@
 - **Stop on a mismatch instead of guessing what the developer meant** — stopping costs a delay and the diary stays intact (fixable); a wrong guess acts on the outside world (wrong result passed on, refund run again) and can't be undone. The engine can't know the developer's intent.
 - **Mark `failed` only for permanent errors (non-determinism), keep `running` for temporary ones** — marking every error failed means a 2-minute mail outage kills the run forever (no worker retries it); treating non-determinism as temporary means workers retry it forever and it fails the same way every time.
 - **Engine finishes the run (Execute) instead of the agent code** — one place decides how a run ended; an agent developer can't forget to finish it or finish it wrongly.
+- **Polling instead of notifications (for now)** — notifications get lost while the worker is down; polling can't miss a run because the runs table IS the to-do list. Cost: up to 1s delay and a query every second, fine at our size.
+- **Worker keeps no state in memory between passes** — everything comes from Postgres each pass, so a restarted (or different) worker resumes correctly; in-memory state dies with the process.
+- **Only one worker in stage 1** — two workers would execute the same runs (double refunds); safe concurrency needs leases (stage 3).
 - **Docker Postgres for tests instead of mocks** — the engine's correctness depends on real Postgres behavior (transactions, constraints); a mock would hide exactly the bugs we care about.
 
 ## Code to know
@@ -97,6 +106,7 @@
 - `internal/engine/step.go → Step (name check)` — in the replay branch, saved name ≠ requested name → `ErrNonDeterminism`, before work could run.
 - `internal/engine/execute.go → Execute` — refuses finished runs, resumes, runs the agent, then switch: nil → completed, ErrNonDeterminism → failed, other error → nothing (stays running).
 - `internal/store/runs.go → FinishRun` — final event + `UPDATE … WHERE status='running'` in one transaction; RowsAffected ≠ 1 → error → rollback.
+- `internal/engine/worker.go → RunWorker` — loop: find running runs → registry lookup → Execute → `select` wait-or-stop. No memory between passes.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
@@ -107,7 +117,7 @@
 - (2026-12-07, again later 2026-12-07) **Position vs name matching** — knew the outcome, not the mechanism: a name lookup asks "is there a `send_email` row?", which is YES for every call (it doesn't say which one), so all 3 calls skip. A position counter moves one row per call, so call 3 finds no row 3 and sends. a step name can repeat (loop); matching by name makes the 3rd `send_email` look done after the 1st was saved. Position identifies the exact call.
 - (2026-12-07) **Failed step saves nothing** — on error Step returns without writing an event (it does NOT save the error); the next execution retries the step. — ✅ answered correctly 2026-12-07 (1/2)
 - (2026-12-07) **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email` but the diary has `send_morning_email` → ErrNonDeterminism, run stops (it does NOT send the morning email). Fix: read the clock inside a Step so replay gets the saved value.
-- (2026-12-07) **What the loser does after ErrConflict** — stop this execution, throw away its own result, re-load the history and follow the winner's result. Don't retry the save as #4 (that records the refund twice). Its own side effect already happened and can't be undone.
+- (2026-12-07, again later 2026-12-07) **What the loser does after ErrConflict** — it does NOT delete anything (append-only; its own save never landed). It throws away its in-memory result and stops. What the error can't undo is B's REAL-WORLD action (its Stripe refund), not the diary. In full: stop this execution, throw away its own result, re-load the history and follow the winner's result. Don't retry the save as #4 (that records the refund twice). Its own side effect already happened and can't be undone.
 - (2026-12-07) **Leaked transaction ≠ crash** — no crash = connection stays open, Postgres frees nothing; leaks drain the pool until the engine freezes. `defer tx.Rollback` prevents it. — ✅ answered correctly 2026-12-07 (1/2)
 
 ## Interview lines
@@ -118,4 +128,5 @@
 - **"Why is a timeout worse than an error?"** — An error is an answer; a timeout is not: the other side may or may not have done the work. Retrying risks doing it twice, not retrying risks never doing it — so side-effecting calls need an idempotency key that makes the retry safe.
 - **"What is non-determinism in durable execution?"** — Replay re-runs the agent code and feeds it saved answers, so the code must make the same steps in the same order every time. Clock reads, random numbers and code changes break that; we detect it by checking each replayed step's name and stop instead of guessing, and the fix is to put anything that varies inside a recorded step.
 - **"How do you handle failures in a long-running workflow?"** — Split them: temporary failures (timeouts, a service down) leave the run alive to be retried; permanent ones (code no longer matches history) mark it failed so it isn't retried forever. Because every finished step is saved, retrying is cheap: replay skips done work.
+- **"Why poll instead of using notifications?"** — A notification sent while the worker is down is gone; with polling the database table is the to-do list, so a restarted worker finds everything it missed. Production systems often combine both: a notification to wake up fast, polling as the safety net.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.

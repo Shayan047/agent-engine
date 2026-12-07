@@ -37,14 +37,23 @@ func Execute(ctx context.Context, pool *pgxpool.Pool, runID int64, agent AgentFu
 
 	switch {
 	case agentErr == nil:
-		return store.FinishRun(ctx, pool, runID, r.lastSeq+1, "completed", map[string]any{})
+		return finished(store.FinishRun(ctx, pool, runID, r.lastSeq+1, "completed", map[string]any{}))
 	case errors.Is(agentErr, ErrNonDeterminism):
 		reason := map[string]string{"reason": agentErr.Error()}
 		if err := store.FinishRun(ctx, pool, runID, r.lastSeq+1, "failed", reason); err != nil {
-			return err
+			return finished(err)
 		}
 		return agentErr
 	default:
 		return agentErr // temporary failure: leave the run "running"
 	}
+}
+
+// finished turns "someone already finished this run" (0 rows updated) into
+// ErrRunFinished, so a worker can recognise it and calmly move on.
+func finished(err error) error {
+	if errors.Is(err, store.ErrNotRunning) {
+		return fmt.Errorf("%w: %v", ErrRunFinished, err)
+	}
+	return err
 }

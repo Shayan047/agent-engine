@@ -3,10 +3,30 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ErrNotRunning means the run is already completed or failed.
+var ErrNotRunning = errors.New("store: run is not running")
+
+// RunRef is what a worker needs to pick a run up: its id and which agent runs it.
+type RunRef struct {
+	ID    int64
+	Agent string
+}
+
+// ListRunning returns every unfinished run, oldest first. The worker polls this.
+func ListRunning(ctx context.Context, pool *pgxpool.Pool) ([]RunRef, error) {
+	rows, err := pool.Query(ctx, `SELECT id, agent FROM runs WHERE status = 'running' ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list running: %w", err)
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[RunRef])
+}
 
 // StartRun creates a run and writes its first event ("RunStarted"), and
 // returns the run id: the tracking number the caller gets back.
@@ -83,7 +103,7 @@ func FinishRun(ctx context.Context, pool *pgxpool.Pool, runID int64, seq int, st
 		return fmt.Errorf("store: update status: %w", err)
 	}
 	if tag.RowsAffected() != 1 {
-		return fmt.Errorf("store: run %d is not running", runID)
+		return fmt.Errorf("%w: run %d", ErrNotRunning, runID)
 	}
 	return tx.Commit(ctx)
 }
