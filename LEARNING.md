@@ -1,7 +1,7 @@
 # LEARNING.md
 
 ## Where we are
-- Stage: 2 — Safe tool calls (idempotency keys, outbox); plan proposed 2026-12-07, waiting for OK
+- Stage: 2 — Safe tool calls (idempotency keys, outbox); plan proposed 2026-12-07, waiting for OK + "go" on 2.1 (explanation already given 12-07: reread it first)
 - Last chunk: 1.8 worker loop (stage 1 done)
 - Next: 2.1 idempotent StartRun (UNIQUE idempotency_key on runs; same key → existing run). Plan: 2.2 step keys · 2.3 fake Stripe honoring keys · 2.4 refund agent sends the key · 2.5 chaos test v1 · 2.6 outbox write · 2.7 outbox sender · 2.8 chaos test v2
 
