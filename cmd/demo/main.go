@@ -57,15 +57,15 @@ func main() {
 		if len(os.Args) == 4 && os.Args[3] == "--with-fraud-check" {
 			fraudCheck = true // pretend a developer deployed changed agent code
 		}
-		r, err := engine.Resume(ctx, pool, runID)
+		fmt.Printf("👷 worker picked up run %d (process id %d)\n", runID, os.Getpid())
+		// Execute resumes the run, runs the agent, then marks it completed/failed.
+		err = engine.Execute(ctx, pool, runID, func(ctx context.Context, r *engine.Run) error {
+			return refundAgent(ctx, r, crashAfter, fraudCheck)
+		})
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("👷 worker picked up run %d (process id %d)\n", runID, os.Getpid())
-		if err := refundAgent(ctx, r, crashAfter, fraudCheck); err != nil {
-			log.Fatal(err)
-		}
-		fmt.Println("🏁 agent finished")
+		fmt.Println("🏁 run completed (event RunCompleted, status = completed)")
 
 	default:
 		log.Fatalf("unknown command %q", os.Args[1])

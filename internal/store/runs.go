@@ -46,3 +46,44 @@ func StartRun(ctx context.Context, pool *pgxpool.Pool, agent string, input any) 
 	}
 	return runID, nil
 }
+
+// RunStatus returns a run's status: "running", "completed" or "failed".
+func RunStatus(ctx context.Context, pool *pgxpool.Pool, runID int64) (string, error) {
+	var status string
+	err := pool.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1`, runID).Scan(&status)
+	if err != nil {
+		return "", fmt.Errorf("store: run %d status: %w", runID, err)
+	}
+	return status, nil
+}
+
+// FinishRun writes the run's final event and updates runs.status, in ONE
+// transaction, so the diary (events) and the quick-lookup summary (status)
+// can never disagree. status is "completed" (event RunCompleted) or
+// "failed" (event RunFailed). seq is the next free event number.
+func FinishRun(ctx context.Context, pool *pgxpool.Pool, runID int64, seq int, status string, payload any) error {
+	eventType := map[string]string{"completed": "RunCompleted", "failed": "RunFailed"}[status]
+	if eventType == "" {
+		return fmt.Errorf("store: finish run: bad status %q", status)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if err := AppendEvent(ctx, tx, runID, seq, eventType, payload); err != nil {
+		return err
+	}
+	// "AND status = 'running'": a run can only be finished once.
+	tag, err := tx.Exec(ctx,
+		`UPDATE runs SET status = $2 WHERE id = $1 AND status = 'running'`, runID, status)
+	if err != nil {
+		return fmt.Errorf("store: update status: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("store: run %d is not running", runID)
+	}
+	return tx.Commit(ctx)
+}

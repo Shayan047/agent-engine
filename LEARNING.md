@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 1 — Event log + replay
-- Last chunk: 1.6 non-determinism check (`internal/engine → Step`, `ErrNonDeterminism`)
-- Next chunk: 1.7 finish run (then 1.8 worker + crash test)
+- Last chunk: 1.7 finish run (`internal/engine → Execute`, `internal/store → FinishRun`)
+- Next chunk: 1.8 worker + crash test (last of stage 1 → then end-of-stage review)
 - Planned: stage 2 chunk 1 = idempotent StartRun (UNIQUE idempotency_key on runs; same key → return existing run), then the Stripe key (`run<id>-step<n>`)
 
 ## Topics we covered
@@ -67,6 +67,8 @@
 - **Name check** — position picks WHICH saved step; the saved `name` must equal the name the code asks for, else `ErrNonDeterminism` before `work` can run, nothing saved, run stops. Diary stays untouched, so old code can still finish it — `internal/engine → Step`
 - **Deploy mid-run** — runs last hours/days, so a run started by OLD code can be resumed by a worker with NEW code. Demo fakes it: `run <id> --with-fraud-check` = "new version" with an extra step — `cmd/demo/main.go`
 - **Read changing values inside a Step** — `hour := Step("read_clock", now)`: the first execution saves 11, replay returns 11 → same branch every time
+- **Execute / FinishRun** — the agent never finishes the run itself; it just returns. `Execute` looks at what it returned: nil → FinishRun "completed"; ErrNonDeterminism → FinishRun "failed"; other error → nothing (stays running, retried later). FinishRun = final event + status update in ONE transaction — `internal/engine → Execute`, `internal/store → FinishRun`
+- **Conditional update (compare-and-set)** — `UPDATE runs SET status='completed' WHERE id=1 AND status='running'`. The condition sits in the WHERE, so once the run is completed the row no longer matches → 0 rows changed (a plain `WHERE id=1` would match again and report 1 row). Even if two workers update at the same instant, Postgres makes the 2nd wait, then re-checks the WHERE on the new value → 0 rows. Always check RowsAffected: an UPDATE that changes nothing is NOT an error — `internal/store → FinishRun`
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, not Stripe's refund. Side effects outside Postgres need a different fix (stage 2)
 
 ## Why we chose this
@@ -82,6 +84,8 @@
 - **Match saved steps by position instead of by name** — the same step name can run several times (a loop of `send_email` to 3 customers). By name, "is send_email saved?" is already yes after the 1st → the 3rd customer never gets an email (or gets the 1st one's result). Position says exactly which call it is; the name is kept only as a sanity check (1.6).
 - **Status = existence of an event instead of a `status` column (pending → done)** — a status column needs two writes per step and edits rows (breaks append-only); a crash between them leaves a "pending" row nobody can interpret.
 - **Stop on a mismatch instead of guessing what the developer meant** — stopping costs a delay and the diary stays intact (fixable); a wrong guess acts on the outside world (wrong result passed on, refund run again) and can't be undone. The engine can't know the developer's intent.
+- **Mark `failed` only for permanent errors (non-determinism), keep `running` for temporary ones** — marking every error failed means a 2-minute mail outage kills the run forever (no worker retries it); treating non-determinism as temporary means workers retry it forever and it fails the same way every time.
+- **Engine finishes the run (Execute) instead of the agent code** — one place decides how a run ended; an agent developer can't forget to finish it or finish it wrongly.
 - **Docker Postgres for tests instead of mocks** — the engine's correctness depends on real Postgres behavior (transactions, constraints); a mock would hide exactly the bugs we care about.
 
 ## Code to know
@@ -91,6 +95,8 @@
 - `internal/engine/step.go → Resume` — loads the diary: keeps StepCompleted events in order (`saved`) and remembers `lastSeq`. Runs nothing.
 - `internal/engine/step.go → Step` — call #i: if `i < len(saved)` return saved[i]'s result without calling work; else run work and save it as event lastSeq+1. Failed work saves nothing.
 - `internal/engine/step.go → Step (name check)` — in the replay branch, saved name ≠ requested name → `ErrNonDeterminism`, before work could run.
+- `internal/engine/execute.go → Execute` — refuses finished runs, resumes, runs the agent, then switch: nil → completed, ErrNonDeterminism → failed, other error → nothing (stays running).
+- `internal/store/runs.go → FinishRun` — final event + `UPDATE … WHERE status='running'` in one transaction; RowsAffected ≠ 1 → error → rollback.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
@@ -98,7 +104,7 @@
 - (2026-12-06, again 2026-12-07) **`down` vs `down -v`** — `-v` deletes the volume = all data (run 42 gone; on next start Migrate recreates EMPTY tables). To keep data use `down` or `stop`; to test an engine restart you don't touch Docker at all.
 
 - (2026-12-07, again later 2026-12-07) **Lost reply → duplicate start** — with TODAY's StartRun, 4 attempts = 4 runs = 4 refunds; nothing deduplicates. Fix: idempotency key, and the shop must send the SAME key on every retry of that request.
-- (2026-12-07) **Position vs name matching** — a step name can repeat (loop); matching by name makes the 3rd `send_email` look done after the 1st was saved. Position identifies the exact call.
+- (2026-12-07, again later 2026-12-07) **Position vs name matching** — knew the outcome, not the mechanism: a name lookup asks "is there a `send_email` row?", which is YES for every call (it doesn't say which one), so all 3 calls skip. A position counter moves one row per call, so call 3 finds no row 3 and sends. a step name can repeat (loop); matching by name makes the 3rd `send_email` look done after the 1st was saved. Position identifies the exact call.
 - (2026-12-07) **Failed step saves nothing** — on error Step returns without writing an event (it does NOT save the error); the next execution retries the step. — ✅ answered correctly 2026-12-07 (1/2)
 - (2026-12-07) **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email` but the diary has `send_morning_email` → ErrNonDeterminism, run stops (it does NOT send the morning email). Fix: read the clock inside a Step so replay gets the saved value.
 - (2026-12-07) **What the loser does after ErrConflict** — stop this execution, throw away its own result, re-load the history and follow the winner's result. Don't retry the save as #4 (that records the refund twice). Its own side effect already happened and can't be undone.
@@ -111,4 +117,5 @@
 - **"Why `defer tx.Rollback()` right after `Begin`?"** — It guarantees every exit path either commits or rolls back. Without it, an early return leaves the transaction open on a live connection; Postgres won't free it, so leaks drain the pool and the service freezes without ever crashing.
 - **"Why is a timeout worse than an error?"** — An error is an answer; a timeout is not: the other side may or may not have done the work. Retrying risks doing it twice, not retrying risks never doing it — so side-effecting calls need an idempotency key that makes the retry safe.
 - **"What is non-determinism in durable execution?"** — Replay re-runs the agent code and feeds it saved answers, so the code must make the same steps in the same order every time. Clock reads, random numbers and code changes break that; we detect it by checking each replayed step's name and stop instead of guessing, and the fix is to put anything that varies inside a recorded step.
+- **"How do you handle failures in a long-running workflow?"** — Split them: temporary failures (timeouts, a service down) leave the run alive to be retried; permanent ones (code no longer matches history) mark it failed so it isn't retried forever. Because every finished step is saved, retrying is cheap: replay skips done work.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.
