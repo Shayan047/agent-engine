@@ -1,10 +1,9 @@
 # LEARNING.md
 
 ## Where we are
-- Stage: 1 — Event log + replay
-- Stage 1 complete (review done 2026-12-07); last chunk 1.8 worker loop
-- Next: stage 2 — list its chunks and wait for OK
-- Planned for stage 2: chunk 1 = idempotent StartRun (UNIQUE idempotency_key on runs; same key → return existing run), then the Stripe key (`run<id>-step<n>`); also the first chaos test (a test that kills a real worker process mid-run)
+- Stage: 2 — Safe tool calls (idempotency keys, outbox); plan proposed 2026-12-07, waiting for OK
+- Last chunk: 1.8 worker loop (stage 1 done)
+- Next: 2.1 idempotent StartRun (UNIQUE idempotency_key on runs; same key → existing run). Plan: 2.2 step keys · 2.3 fake Stripe honoring keys · 2.4 refund agent sends the key · 2.5 chaos test v1 · 2.6 outbox write · 2.7 outbox sender · 2.8 chaos test v2
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -124,11 +123,11 @@ Spaced repetition: each spot has a level and a due date. Correct when due → le
 Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L5 monthly (mastered, still asked). Never removed.
 
 **L0 (ask at the next quiz)**
-- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. `⚠️12-07`
+- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. `⚠️12-07 ⚠️12-07`
 - **`down` vs `down -v`** — `-v` deletes the volume = all data (on next start Migrate recreates EMPTY tables). To keep data: `down` or `stop`; to test an engine restart, don't touch Docker at all. `⚠️12-06 ⚠️12-07`
-- **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email`, the diary has `send_morning_email` → ErrNonDeterminism, run stops (nothing is sent). Fix: read the clock inside a Step. Same with a Go map loop (random order): replay carol→alice→bob gives Carol Alice's saved result (no email), Alice Bob's, and Bob gets a 2nd email; the name check can't see it. Fix: sorted list. `⚠️12-07 ⚠️12-07`
 
 **L1 (due 2026-12-08)**
+- **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email`, the diary has `send_morning_email` → ErrNonDeterminism, run stops (nothing is sent). Fix: read the clock inside a Step (replay hands back the saved Friday automatically; agent code never needs an "am I replaying?" branch). Same with a Go map loop (random order): replay carol→alice→bob gives Carol Alice's saved result (no email), Alice Bob's, and Bob gets a 2nd email; the name check can't see it. Fix: sorted list. `⚠️12-07 ⚠️12-07 ✅12-07`
 - **What the loser does after ErrConflict** — deletes nothing (append-only; its save never landed): throws away its in-memory result, stops, reloads and follows the winner. Never re-saves as #4. The error can't undo its REAL-WORLD action (its Stripe refund). `⚠️12-07 ⚠️12-07 ✅12-07`
 - **Lost reply → duplicate start** — with today's StartRun, 4 attempts = 4 runs = 4 refunds. Fix: idempotency key, and the shop sends the SAME key on every retry of that request. `⚠️12-07 ⚠️12-07 ✅12-07`
 - **Position vs name matching** — a name lookup asks "is there a `send_email` row?" → YES for every call (it never says which one), so all 3 calls skip. A position counter moves one row per call, so call 3 finds no row and sends. `❌12-07 ⚠️12-07 ✅12-07`
