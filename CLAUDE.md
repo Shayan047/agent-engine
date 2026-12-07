@@ -57,7 +57,7 @@ Wait for me to say I've reviewed it. Not every chunk needs this; save it for cod
 Ask 3 numbered questions:
 1. About this chunk (or the code I just reviewed).
 2. A **"what if"** that pushes me in a direction I wouldn't think of on my own: a crash at an awkward moment, two workers at once, a slow network, a retry, 100x the load.
-3. **Review** from an earlier chunk. Pick from Weak spots first.
+3. **Review** from an earlier chunk. Pick a **due** weak spot first (lowest level first); if none is due, any earlier topic.
 
 Mix question types: what-if failure, **why did we choose X instead of Y**, predict what happens in a scenario, spot the flaw in a design, explain it in 30 seconds like in an interview.
 **Ask about concepts, never "what does this line of code do"**: the AI writes the code, so every question is a scenario or a choice whose answer is a concept.
@@ -79,19 +79,23 @@ This is what I'll use to revise and what you'll use to quiz me. It can grow past
 - **Why we chose this:** every design choice, plus every "why X instead of Y" question you asked me. Each entry has *the choice — the alternative — why — what would go wrong with the alternative.*
   Example: `Postgres queue (SKIP LOCKED) instead of Kafka — step save and enqueue must happen in one transaction; with Kafka, a crash between the two loses or duplicates a step.`
 - **Code to know:** each important piece of code I reviewed: `file → function` plus one line on what it does.
-- **Weak spots:** concepts I got wrong or partly, with the date. Remove one once I answer it correctly in 2 later quizzes.
+- **Weak spots:** concepts I got wrong or partly, kept with **spaced repetition** (long-term memory needs revision spread over time), never removed. Each has a level, a due date and a short answer history (e.g. `⚠️12-06 ✅12-07`):
+  - Intervals: L0 = next quiz · L1 = 1 day · L2 = 3 days · L3 = 1 week · L4 = 2 weeks · L5 = monthly ("mastered", still asked).
+  - Answered correctly **when due** → up one level, new due date. Correct before it's due → noted, but no level-up (cramming doesn't count).
+  - Partly or wrong → back to L0.
 - **Interview lines:** one-to-two-sentence answers to hard questions I've learned to answer.
 
 **When it passes ~300 lines:** compress older stages (shorter entries, merge similar ones). Never delete Why-we-chose-this or Weak-spots entries.
 
 ## Start of every session
-Read `LEARNING.md`, tell me where we are in 2–3 lines, ask **2 warm-up review questions** (Weak spots first), then propose the next chunk.
+Read `LEARNING.md`, tell me where we are in 2–3 lines, ask **2 warm-up review questions** (due weak spots first, lowest level first), then propose the next chunk.
 
 ## End of every stage
 Before starting the next stage:
 - a **6-question mixed review** covering the whole project so far, including at least one "why did we choose X" and one "what breaks if we change this design" question,
 - a 5-line stage recap added to `LEARNING.md`,
-- an update to `README.md` saying what the system can now do and how to run it.
+- an update to `README.md` saying what the system can now do and how to run it,
+- a stage record in `docs/case-study/stage-N.md`, raw material for the case study I'll write at the end of the project: the stage's goal, what was built and the results (tests, demos), my weak areas (what I misunderstood → what made it click), my strong areas, and the key design decisions. Unlike `LEARNING.md`, this file is never compressed and weak spots are never removed from it: it records the journey.
 
 ## Words I may type
 - **go**: start the chunk

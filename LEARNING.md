@@ -110,15 +110,22 @@
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
-- (2026-12-06) **Pool vs ping** — creating a pool does not connect; only the ping (or first query) does. Why ping at startup. Also: the pool has a MAX size (pgx: CPU cores, min 4 → 8 on this laptop); extra requests wait in line. — ✅ max-size part answered correctly 2026-12-07 (1/2)
-- (2026-12-06, again 2026-12-07) **`down` vs `down -v`** — `-v` deletes the volume = all data (run 42 gone; on next start Migrate recreates EMPTY tables). To keep data use `down` or `stop`; to test an engine restart you don't touch Docker at all.
+Spaced repetition: each spot has a level and a due date. Correct when due → level up; partly/wrong → back to L0.
+Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L5 monthly (mastered, still asked). Never removed.
 
-- (2026-12-07, again later 2026-12-07) **Lost reply → duplicate start** — with TODAY's StartRun, 4 attempts = 4 runs = 4 refunds; nothing deduplicates. Fix: idempotency key, and the shop must send the SAME key on every retry of that request.
-- (2026-12-07, again later 2026-12-07) **Position vs name matching** — knew the outcome, not the mechanism: a name lookup asks "is there a `send_email` row?", which is YES for every call (it doesn't say which one), so all 3 calls skip. A position counter moves one row per call, so call 3 finds no row 3 and sends. a step name can repeat (loop); matching by name makes the 3rd `send_email` look done after the 1st was saved. Position identifies the exact call.
-- (2026-12-07) **Failed step saves nothing** — on error Step returns without writing an event (it does NOT save the error); the next execution retries the step. — ✅ answered correctly 2026-12-07 (1/2)
-- (2026-12-07) **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email` but the diary has `send_morning_email` → ErrNonDeterminism, run stops (it does NOT send the morning email). Fix: read the clock inside a Step so replay gets the saved value.
-- (2026-12-07, again later 2026-12-07) **What the loser does after ErrConflict** — it does NOT delete anything (append-only; its own save never landed). It throws away its in-memory result and stops. What the error can't undo is B's REAL-WORLD action (its Stripe refund), not the diary. In full: stop this execution, throw away its own result, re-load the history and follow the winner's result. Don't retry the save as #4 (that records the refund twice). Its own side effect already happened and can't be undone.
-- (2026-12-07) **Leaked transaction ≠ crash** — no crash = connection stays open, Postgres frees nothing; leaks drain the pool until the engine freezes. `defer tx.Rollback` prevents it. — ✅ answered correctly 2026-12-07 (1/2)
+**L0 (ask at the next quiz)**
+- **`down` vs `down -v`** — `-v` deletes the volume = all data (on next start Migrate recreates EMPTY tables). To keep data: `down` or `stop`; to test an engine restart, don't touch Docker at all. `⚠️12-06 ⚠️12-07`
+- **Lost reply → duplicate start** — with today's StartRun, 4 attempts = 4 runs = 4 refunds. Fix: idempotency key, and the shop sends the SAME key on every retry of that request. `⚠️12-07 ⚠️12-07`
+- **Position vs name matching** — a name lookup asks "is there a `send_email` row?" → YES for every call (it never says which one), so all 3 calls skip. A position counter moves one row per call, so call 3 finds no row and sends. `❌12-07 ⚠️12-07`
+- **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email`, the diary has `send_morning_email` → ErrNonDeterminism, run stops (nothing is sent). Fix: read the clock inside a Step. `⚠️12-07`
+- **What the loser does after ErrConflict** — deletes nothing (append-only; its save never landed): throws away its in-memory result, stops, reloads and follows the winner. Never re-saves as #4. The error can't undo its REAL-WORLD action (its Stripe refund). `⚠️12-07 ⚠️12-07`
+
+**L1 (due 2026-12-08)**
+- **Pool vs ping** — creating a pool does not connect; only the ping (or first query) does, so we ping at startup. The pool has a MAX size (pgx: CPU cores, min 4 → 8 here); extra requests wait in line. `⚠️12-06 ⚠️12-07 ✅12-07`
+- **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease). `⚠️12-07 ✅12-07 ✅12-07`
+- **DB down mid-run** — not saved = didn't happen: the unsaved step re-runs on replay. Fine for an LLM call, dangerous for side effects (Stripe). `⚠️12-06 ✅12-06 ✅12-07`
+- **Failed step saves nothing** — on error Step writes no event (it does NOT save the error); the next execution retries the step. `⚠️12-07 ✅12-07`
+- **Leaked transaction ≠ crash** — no crash = connection stays open, Postgres frees nothing; leaks drain the pool until the engine freezes. `defer tx.Rollback` prevents it. `❌12-07 ✅12-07`
 
 ## Interview lines
 - **"What is this project?"** — A durable execution engine for LLM agents: it records every completed step in Postgres, so a crashed run resumes from its last step instead of starting over, and tool calls like payments never run twice. Like a small Temporal, built from scratch in Go.
