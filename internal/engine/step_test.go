@@ -136,3 +136,42 @@ func TestReplaySkipsFinishedSteps(t *testing.T) {
 		t.Fatalf("history has %d events, want 4", len(history))
 	}
 }
+
+// The run was started with old code (decide → refund). While it was down, a
+// fraud_check step was inserted before refund. Replay must stop at the
+// mismatch, not hand "re_abc" to fraud_check and then refund a second time.
+func TestReplayDetectsChangedCode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	stripeCalls, fraudCalls := 0, 0
+
+	runID, err := store.StartRun(ctx, pool, "refund", map[string]int{"order_id": 123})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Old code: decide, refund. Both saved.
+	r1, _ := Resume(ctx, pool, runID)
+	Step(ctx, r1, "decide", func(context.Context) (string, error) { return "approve", nil })
+	Step(ctx, r1, "refund", func(context.Context) (string, error) { stripeCalls++; return "re_abc", nil })
+
+	// New code: decide, fraud_check, refund.
+	r2, _ := Resume(ctx, pool, runID)
+	if _, err := Step(ctx, r2, "decide", func(context.Context) (string, error) { return "approve", nil }); err != nil {
+		t.Fatalf("decide should still replay fine: %v", err)
+	}
+	_, err = Step(ctx, r2, "fraud_check", func(context.Context) (string, error) { fraudCalls++; return "ok", nil })
+	if !errors.Is(err, ErrNonDeterminism) {
+		t.Fatalf("want ErrNonDeterminism, got %v", err)
+	}
+	t.Logf("stopped with: %v", err)
+
+	if fraudCalls != 0 || stripeCalls != 1 {
+		t.Fatalf("fraud=%d stripe=%d, want 0 and 1", fraudCalls, stripeCalls)
+	}
+	history, _ := store.LoadHistory(ctx, pool, runID)
+	if len(history) != 3 {
+		t.Fatalf("history has %d events, want 3 (nothing new written)", len(history))
+	}
+}

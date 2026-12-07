@@ -2,8 +2,9 @@
 
 ## Where we are
 - Stage: 1 — Event log + replay
-- Last chunk: 1.5 Step + replay (`internal/engine → Resume, Step`) + hand-driven demo (`cmd/demo`)
-- Next chunk: 1.6 non-determinism check (then 1.7 finish run, 1.8 worker + crash test)
+- Last chunk: 1.6 non-determinism check (`internal/engine → Step`, `ErrNonDeterminism`)
+- Next chunk: 1.7 finish run (then 1.8 worker + crash test)
+- Planned: stage 2 chunk 1 = idempotent StartRun (UNIQUE idempotency_key on runs; same key → return existing run), then the Stripe key (`run<id>-step<n>`)
 
 ## Topics we covered
 ### Big picture
@@ -42,6 +43,7 @@
 - **Event** — a record of something that ALREADY happened in a run, written after it finished (past tense: RunStarted, StepCompleted, RunCompleted). Not a request, not work in progress. A run's events = its diary; replay reads it from the top — `internal/store → AppendEvent / LoadHistory`
 - **Worker** — just a running copy of a program that runs agent code. Engine started 3 times = 3 workers. Loop: find unfinished run → run next steps → save an event after each. More workers = speed + survival; danger = two grab the same run (stage 3)
 - **Optimistic concurrency** — no lock up front; the writer says "I'm writing #3", the `(run_id, seq)` key lets exactly one #3 win, the rest get `ErrConflict`. Google Docs (detect clash on save) vs library book (pessimistic lock) — `internal/store → AppendEvent`
+- **What ErrConflict means** — "this position is already recorded, by someone else, with THEIR result" (which may differ: their LLM said approve, yours deny). Your view of the history is stale (they may be at #5 already) → stop, reload, use the winner's version. It does NOT undo your side effect
 - **Goroutine** — a lightweight function running at the same time as the rest of the program (`go f()`). Test fakes 10 workers as 10 goroutines; the pool opens extra connections, so Postgres sees 10 separate writers — `internal/store/events_test.go`
 - **Flaky test** — a test whose result depends on timing/luck. We ran the race test 20× (200 racers): always 1 winner, 9 refused → the rule doesn't depend on who's fastest
 - **Single write vs pair** — one INSERT is already all-or-nothing on its own; a transaction only matters when 2+ writes must stick together
@@ -61,6 +63,10 @@
 - **Existence = done** — there is no "done" column: a StepCompleted event is written only AFTER the work finished, so a row existing means done, no row means not done. `type` filters step events, `seq` orders them
 - **Ambiguous failure (timeout)** — "Stripe said no" is a clear answer; a timeout means we DON'T KNOW if it happened. Step saves nothing on error, so the next execution retries → possible 2nd refund. Fix: idempotency key sent to Stripe (stage 2)
 - **Demo CLI** — `go run ./cmd/demo start` / `run <id> --crash-after refund` / `run <id>`: each command is a separate process (= separate worker); watch `runs`/`events` in DBeaver (db/user/pass: engine) — `cmd/demo/main.go`
+- **Non-determinism** — replay only works if the agent code, given the same saved answers, makes the SAME Step calls in the SAME order. Broken by: deploying changed code mid-run, or branching on things that change between executions (current time, random numbers, Go map order)
+- **Name check** — position picks WHICH saved step; the saved `name` must equal the name the code asks for, else `ErrNonDeterminism` before `work` can run, nothing saved, run stops. Diary stays untouched, so old code can still finish it — `internal/engine → Step`
+- **Deploy mid-run** — runs last hours/days, so a run started by OLD code can be resumed by a worker with NEW code. Demo fakes it: `run <id> --with-fraud-check` = "new version" with an extra step — `cmd/demo/main.go`
+- **Read changing values inside a Step** — `hour := Step("read_clock", now)`: the first execution saves 11, replay returns 11 → same branch every time
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, not Stripe's refund. Side effects outside Postgres need a different fix (stage 2)
 
 ## Why we chose this
@@ -75,6 +81,7 @@
 - **One `AppendEvent` taking an interface instead of two functions (pool / tx versions)** — two copies of the INSERT + conflict check drift apart: fix a bug in one, forget the other.
 - **Match saved steps by position instead of by name** — the same step name can run several times (a loop of `send_email` to 3 customers). By name, "is send_email saved?" is already yes after the 1st → the 3rd customer never gets an email (or gets the 1st one's result). Position says exactly which call it is; the name is kept only as a sanity check (1.6).
 - **Status = existence of an event instead of a `status` column (pending → done)** — a status column needs two writes per step and edits rows (breaks append-only); a crash between them leaves a "pending" row nobody can interpret.
+- **Stop on a mismatch instead of guessing what the developer meant** — stopping costs a delay and the diary stays intact (fixable); a wrong guess acts on the outside world (wrong result passed on, refund run again) and can't be undone. The engine can't know the developer's intent.
 - **Docker Postgres for tests instead of mocks** — the engine's correctness depends on real Postgres behavior (transactions, constraints); a mock would hide exactly the bugs we care about.
 
 ## Code to know
@@ -83,18 +90,19 @@
 - `internal/store/runs.go → StartRun` — opens a tx from the pool, inserts the run, passes `tx` to AppendEvent for event #1, commits both together.
 - `internal/engine/step.go → Resume` — loads the diary: keeps StepCompleted events in order (`saved`) and remembers `lastSeq`. Runs nothing.
 - `internal/engine/step.go → Step` — call #i: if `i < len(saved)` return saved[i]'s result without calling work; else run work and save it as event lastSeq+1. Failed work saves nothing.
+- `internal/engine/step.go → Step (name check)` — in the replay branch, saved name ≠ requested name → `ErrNonDeterminism`, before work could run.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
 - (2026-12-06) **Pool vs ping** — creating a pool does not connect; only the ping (or first query) does. Why ping at startup. Also: the pool has a MAX size (pgx: CPU cores, min 4 → 8 on this laptop); extra requests wait in line. — ✅ max-size part answered correctly 2026-12-07 (1/2)
-- (2026-12-06) **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease). — ✅ answered correctly 2026-12-07 (1/2)
-- (2026-12-06) **DB down mid-run** — the unsaved step is not lost forever: not saved = didn't happen, replay re-runs it. Dangerous only for side effects (Stripe). — ✅ answered correctly 2026-12-06 (1/2)
 - (2026-12-06, again 2026-12-07) **`down` vs `down -v`** — `-v` deletes the volume = all data (run 42 gone; on next start Migrate recreates EMPTY tables). To keep data use `down` or `stop`; to test an engine restart you don't touch Docker at all.
 
 - (2026-12-07, again later 2026-12-07) **Lost reply → duplicate start** — with TODAY's StartRun, 4 attempts = 4 runs = 4 refunds; nothing deduplicates. Fix: idempotency key, and the shop must send the SAME key on every retry of that request.
 - (2026-12-07) **Position vs name matching** — a step name can repeat (loop); matching by name makes the 3rd `send_email` look done after the 1st was saved. Position identifies the exact call.
-- (2026-12-07) **Failed step saves nothing** — on error Step returns without writing an event (it does NOT save the error); the next execution retries the step.
-- (2026-12-07) **Leaked transaction ≠ crash** — no crash = connection stays open, Postgres frees nothing; leaks drain the pool until the engine freezes. `defer tx.Rollback` prevents it.
+- (2026-12-07) **Failed step saves nothing** — on error Step returns without writing an event (it does NOT save the error); the next execution retries the step. — ✅ answered correctly 2026-12-07 (1/2)
+- (2026-12-07) **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email` but the diary has `send_morning_email` → ErrNonDeterminism, run stops (it does NOT send the morning email). Fix: read the clock inside a Step so replay gets the saved value.
+- (2026-12-07) **What the loser does after ErrConflict** — stop this execution, throw away its own result, re-load the history and follow the winner's result. Don't retry the save as #4 (that records the refund twice). Its own side effect already happened and can't be undone.
+- (2026-12-07) **Leaked transaction ≠ crash** — no crash = connection stays open, Postgres frees nothing; leaks drain the pool until the engine freezes. `defer tx.Rollback` prevents it. — ✅ answered correctly 2026-12-07 (1/2)
 
 ## Interview lines
 - **"What is this project?"** — A durable execution engine for LLM agents: it records every completed step in Postgres, so a crashed run resumes from its last step instead of starting over, and tool calls like payments never run twice. Like a small Temporal, built from scratch in Go.
@@ -102,4 +110,5 @@
 - **"Optimistic vs pessimistic concurrency?"** — Optimistic: don't lock, detect the clash on write (we use a unique key on (run_id, seq)); cheap when clashes are rare. Pessimistic: lock first; better when clashes are frequent or wasted work is expensive, but needs expiry (leases) so a dead holder can't block forever.
 - **"Why `defer tx.Rollback()` right after `Begin`?"** — It guarantees every exit path either commits or rolls back. Without it, an early return leaves the transaction open on a live connection; Postgres won't free it, so leaks drain the pool and the service freezes without ever crashing.
 - **"Why is a timeout worse than an error?"** — An error is an answer; a timeout is not: the other side may or may not have done the work. Retrying risks doing it twice, not retrying risks never doing it — so side-effecting calls need an idempotency key that makes the retry safe.
+- **"What is non-determinism in durable execution?"** — Replay re-runs the agent code and feeds it saved answers, so the code must make the same steps in the same order every time. Clock reads, random numbers and code changes break that; we detect it by checking each replayed step's name and stop instead of guessing, and the fix is to put anything that varies inside a recorded step.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.

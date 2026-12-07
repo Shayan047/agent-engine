@@ -5,11 +5,17 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/Shayan047/agent-engine/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ErrNonDeterminism means the agent code no longer matches the run's history
+// (e.g. a step was inserted while the run was halfway). Replaying on would hand
+// one step's saved result to a different step, so we stop instead.
+var ErrNonDeterminism = errors.New("engine: agent code does not match the run's history")
 
 // Run is ONE execution of an agent's code for a run. After a crash, a new
 // Run is made for the same run id; it starts from the top of the agent code.
@@ -60,6 +66,12 @@ func Step[T any](ctx context.Context, r *Run, name string, work func(context.Con
 		var p stepPayload
 		if err := json.Unmarshal(r.saved[i].Payload, &p); err != nil {
 			return zero, fmt.Errorf("engine: step %q: bad saved payload: %w", name, err)
+		}
+		// Position says WHICH saved step this is; the name checks it's the
+		// step the code thinks it is. Mismatch → the code changed: stop.
+		if p.Name != name {
+			return zero, fmt.Errorf("%w: run %d, step %d: code asks for %q but history has %q",
+				ErrNonDeterminism, r.ID, i+1, name, p.Name)
 		}
 		var result T
 		if err := json.Unmarshal(p.Result, &result); err != nil {

@@ -4,6 +4,7 @@
 //	go run ./cmd/demo start                      → creates a run, prints its id
 //	go run ./cmd/demo run 1 --crash-after refund → runs the agent, dies after "refund"
 //	go run ./cmd/demo run 1                      → a NEW process resumes run 1
+//	go run ./cmd/demo run 1 --with-fraud-check   → "new code" with an extra step
 package main
 
 import (
@@ -49,16 +50,19 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		crashAfter := ""
+		crashAfter, fraudCheck := "", false
 		if len(os.Args) == 5 && os.Args[3] == "--crash-after" {
 			crashAfter = os.Args[4]
+		}
+		if len(os.Args) == 4 && os.Args[3] == "--with-fraud-check" {
+			fraudCheck = true // pretend a developer deployed changed agent code
 		}
 		r, err := engine.Resume(ctx, pool, runID)
 		if err != nil {
 			log.Fatal(err)
 		}
 		fmt.Printf("👷 worker picked up run %d (process id %d)\n", runID, os.Getpid())
-		if err := refundAgent(ctx, r, crashAfter); err != nil {
+		if err := refundAgent(ctx, r, crashAfter, fraudCheck); err != nil {
 			log.Fatal(err)
 		}
 		fmt.Println("🏁 agent finished")
@@ -70,7 +74,7 @@ func main() {
 
 // refundAgent is the agent code. Every execution runs it from the top.
 // A 🔴 line means the outside world was really called; no 🔴 = from the diary.
-func refundAgent(ctx context.Context, r *engine.Run, crashAfter string) error {
+func refundAgent(ctx context.Context, r *engine.Run, crashAfter string, fraudCheck bool) error {
 	decision, err := engine.Step(ctx, r, "decide", func(ctx context.Context) (string, error) {
 		fmt.Println("   🔴 calling LLM (fake) → \"approve\"")
 		return "approve", nil
@@ -80,6 +84,16 @@ func refundAgent(ctx context.Context, r *engine.Run, crashAfter string) error {
 	}
 	fmt.Printf("✔ decide = %q\n", decision)
 	crashIf(crashAfter, "decide")
+
+	if fraudCheck { // the "new code": a step inserted before refund
+		if _, err := engine.Step(ctx, r, "fraud_check", func(ctx context.Context) (string, error) {
+			fmt.Println("   🔴 running fraud check (fake) → ok")
+			return "ok", nil
+		}); err != nil {
+			return err
+		}
+		fmt.Println("✔ fraud_check = ok")
+	}
 
 	refundID, err := engine.Step(ctx, r, "refund", func(ctx context.Context) (string, error) {
 		fmt.Println("   🔴 calling Stripe (fake) → refund $50, id re_abc")
