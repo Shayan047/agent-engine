@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -83,6 +85,43 @@ func TestStartRunSameKeySameRun(t *testing.T) {
 	other, err := StartRun(ctx, pool, key+"-other-order", "refund", map[string]int{"order_id": 456})
 	if err != nil || other == ids[0] {
 		t.Fatalf("different key: id %d, err %v; want a new run", other, err)
+	}
+}
+
+// The four cases of a key clash:
+//
+//	same key, same request       → the existing run (a retry)
+//	same key, different request  → ErrKeyReused (a caller bug)
+//	different key, any request   → a new run (a new intent)
+func TestStartRunKeyReuse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	key := uniqueKey(t)
+
+	first, err := StartRun(ctx, pool, key, "refund", json.RawMessage(`{"order_id": 123,  "amount": 50}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Retry: same data, different key order and spacing → still the same request.
+	retry, err := StartRun(ctx, pool, key, "refund", json.RawMessage(`{"amount":50,"order_id":123}`))
+	if err != nil || retry != first {
+		t.Fatalf("retry: id %d, err %v; want run %d", retry, err, first)
+	}
+
+	// Same key, different input or different agent → refused.
+	if _, err := StartRun(ctx, pool, key, "refund", json.RawMessage(`{"order_id": 124, "amount": 50}`)); !errors.Is(err, ErrKeyReused) {
+		t.Fatalf("different input: err = %v, want ErrKeyReused", err)
+	}
+	if _, err := StartRun(ctx, pool, key, "email", json.RawMessage(`{"order_id": 123, "amount": 50}`)); !errors.Is(err, ErrKeyReused) {
+		t.Fatalf("different agent: err = %v, want ErrKeyReused", err)
+	}
+
+	// Different key, same request → a second, separate run (e.g. a 2nd refund).
+	second, err := StartRun(ctx, pool, key+"-2nd-refund", "refund", json.RawMessage(`{"order_id": 123, "amount": 50}`))
+	if err != nil || second == first {
+		t.Fatalf("new key: id %d, err %v; want a new run", second, err)
 	}
 }
 

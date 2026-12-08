@@ -13,6 +13,10 @@ import (
 // ErrNotRunning means the run is already completed or failed.
 var ErrNotRunning = errors.New("store: run is not running")
 
+// ErrKeyReused means an idempotency key came back with a DIFFERENT request
+// (other agent or input): a caller bug, not a retry.
+var ErrKeyReused = errors.New("store: idempotency key reused for a different request")
+
 // RunRef is what a worker needs to pick a run up: its id and which agent runs it.
 type RunRef struct {
 	ID    int64
@@ -67,13 +71,22 @@ func StartRun(ctx context.Context, pool *pgxpool.Pool, key, agent string, input 
 		 RETURNING id`,
 		key, agent, data).Scan(&runID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// A retry: hand back the run that already exists. Nothing was
-		// written, so the deferred Rollback just ends the transaction.
+		// The key is taken. A real retry carries the same request (agent +
+		// input); a different one means the caller reused a key by mistake,
+		// and quietly returning the old run would hide that (order 124 would
+		// never be refunded). JSONB "=" ignores key order and spacing.
+		var sameRequest bool
 		err = tx.QueryRow(ctx,
-			`SELECT id FROM runs WHERE idempotency_key = $1`, key).Scan(&runID)
+			`SELECT id, agent = $2 AND input = $3 FROM runs WHERE idempotency_key = $1`,
+			key, agent, data).Scan(&runID, &sameRequest)
 		if err != nil {
 			return 0, fmt.Errorf("store: find run for key %q: %w", key, err)
 		}
+		if !sameRequest {
+			return 0, fmt.Errorf("%w: key %q belongs to run %d", ErrKeyReused, key, runID)
+		}
+		// A retry: hand back the existing run. Nothing was written, so the
+		// deferred Rollback just ends the transaction.
 		return runID, nil
 	}
 	if err != nil {
