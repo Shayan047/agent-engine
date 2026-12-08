@@ -86,6 +86,10 @@
 - **Go map order is random** — looping over a map gives a different order each execution → replay hands saved results to the wrong customers, and the name check can't see it (all names are `send_email`). Loop over a sorted list, or read the list inside a Step
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, not Stripe's refund. Side effects outside Postgres need a different fix (stage 2)
 
+### Stage 2 — Safe tool calls
+- **Race (check-then-act)** — "SELECT: any run with this key? → none → INSERT" is two separate trips to Postgres; a second request's check can land in the gap and also see none → two runs (42, 43) for one order. The gap lasts until COMMIT (uncommitted rows are invisible), and retries arrive exactly when the first request is slow = gap widest. A transaction does NOT close it (not a lock). Fix: UNIQUE key — Postgres checks and writes as one action and makes a same-key insert WAIT; different keys never clash or wait
+- **Who decides "same request"?** — only the shop: it makes the key once per intended action and resends it on retries. Comparing `input` isn't enough (two real refunds on one order look identical). Engine compares the key text exactly
+
 ## Why we chose this
 - **pgx instead of `database/sql` + `lib/pq`** — lib/pq is in maintenance mode; pgx is the actively maintained, Postgres-specific driver with a built-in pool. With lib/pq we'd get fewer fixes and no native pool.
 - **Ping at startup instead of finding out on the first query** — a dead DB should stop the engine immediately. Without the ping, the engine looks healthy, calls the LLM, then crashes on the save: wasted call, confusing error far from the cause.
@@ -123,8 +127,10 @@ Spaced repetition: each spot has a level and a due date. Correct when due → le
 Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L5 monthly (mastered, still asked). Never removed.
 
 **L0 (ask at the next quiz)**
-- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. `⚠️12-07 ⚠️12-07`
-- **`down` vs `down -v`** — `-v` deletes the volume = all data (on next start Migrate recreates EMPTY tables). To keep data: `down` or `stop`; to test an engine restart, don't touch Docker at all. `⚠️12-06 ⚠️12-07`
+- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. `⚠️12-07 ⚠️12-07 ⚠️12-08`
+
+**L1 (due 2026-12-09)**
+- **`down` vs `down -v`** — `-v` deletes the volume = all data (`up` only starts Postgres; the engine's Migrate then recreates EMPTY tables). To keep data: `down` or `stop`; to test an engine restart, don't touch Docker at all. `⚠️12-06 ⚠️12-07 ✅12-08`
 
 **L1 (due 2026-12-08)**
 - **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email`, the diary has `send_morning_email` → ErrNonDeterminism, run stops (nothing is sent). Fix: read the clock inside a Step (replay hands back the saved Friday automatically; agent code never needs an "am I replaying?" branch). Same with a Go map loop (random order): replay carol→alice→bob gives Carol Alice's saved result (no email), Alice Bob's, and Bob gets a 2nd email; the name check can't see it. Fix: sorted list. `⚠️12-07 ⚠️12-07 ✅12-07`
