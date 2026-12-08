@@ -31,10 +31,17 @@ func ListRunning(ctx context.Context, pool *pgxpool.Pool) ([]RunRef, error) {
 // StartRun creates a run and writes its first event ("RunStarted"), and
 // returns the run id: the tracking number the caller gets back.
 //
+// key is the caller's idempotency key. If a run with this key already exists
+// (the caller is retrying because our reply got lost), nothing is created and
+// the EXISTING run's id is returned, so a retry can never start a second refund.
+//
 // Both writes happen in ONE transaction. Without it, a crash between them
 // would leave a "running" run with an empty history: a diary with no first
 // page that a worker would pick up but could never make progress on.
-func StartRun(ctx context.Context, pool *pgxpool.Pool, agent string, input any) (int64, error) {
+func StartRun(ctx context.Context, pool *pgxpool.Pool, key, agent string, input any) (int64, error) {
+	if key == "" {
+		return 0, errors.New("store: start run: idempotency key is required")
+	}
 	data, err := json.Marshal(input)
 	if err != nil {
 		return 0, fmt.Errorf("store: encode input: %w", err)
@@ -47,10 +54,28 @@ func StartRun(ctx context.Context, pool *pgxpool.Pool, agent string, input any) 
 	defer tx.Rollback(ctx) // crash or error before Commit → both writes vanish
 
 	// Write 1: the run row. Postgres picks the id (e.g. 42).
+	//
+	// We do NOT "SELECT first, insert if missing": two retries arriving
+	// together would both see "missing" and both insert. Instead the UNIQUE
+	// key decides inside Postgres: check + write are one action, and a
+	// same-key insert in flight makes us wait for it to commit or roll back.
+	// Key already taken → DO NOTHING → no row comes back.
 	var runID int64
 	err = tx.QueryRow(ctx,
-		`INSERT INTO runs (agent, input) VALUES ($1, $2) RETURNING id`,
-		agent, data).Scan(&runID)
+		`INSERT INTO runs (idempotency_key, agent, input) VALUES ($1, $2, $3)
+		 ON CONFLICT (idempotency_key) DO NOTHING
+		 RETURNING id`,
+		key, agent, data).Scan(&runID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// A retry: hand back the run that already exists. Nothing was
+		// written, so the deferred Rollback just ends the transaction.
+		err = tx.QueryRow(ctx,
+			`SELECT id FROM runs WHERE idempotency_key = $1`, key).Scan(&runID)
+		if err != nil {
+			return 0, fmt.Errorf("store: find run for key %q: %w", key, err)
+		}
+		return runID, nil
+	}
 	if err != nil {
 		return 0, fmt.Errorf("store: insert run: %w", err)
 	}

@@ -34,8 +34,8 @@ func TestWorkerPicksUpAndRetries(t *testing.T) {
 		return err
 	}
 
-	runA, _ := store.StartRun(ctx, pool, agentName, map[string]int{"order_id": 1})
-	runB, _ := store.StartRun(ctx, pool, agentName, map[string]int{"order_id": 2})
+	runA, _ := store.StartRun(ctx, pool, agentName+"-order-1", agentName, map[string]int{"order_id": 1})
+	runB, _ := store.StartRun(ctx, pool, agentName+"-order-2", agentName, map[string]int{"order_id": 2})
 
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	done := make(chan struct{})

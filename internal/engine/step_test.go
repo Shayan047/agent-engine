@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -28,6 +29,12 @@ func testPool(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("migrate: %v", err)
 	}
 	return pool
+}
+
+// uniqueKey makes an idempotency key no earlier test run has used: the test
+// database keeps its rows between runs, so a fixed key would find old runs.
+func uniqueKey(t *testing.T) string {
+	return fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
 }
 
 // Refund is a struct result, to show Step works for any type (generics).
@@ -90,7 +97,7 @@ func TestReplaySkipsFinishedSteps(t *testing.T) {
 	pool := testPool(t)
 	tools := &fakeTools{emailFails: true, log: t.Logf}
 
-	runID, err := store.StartRun(ctx, pool, "refund", map[string]int{"order_id": 123})
+	runID, err := store.StartRun(ctx, pool, uniqueKey(t), "refund", map[string]int{"order_id": 123})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +153,7 @@ func TestReplayDetectsChangedCode(t *testing.T) {
 	pool := testPool(t)
 	stripeCalls, fraudCalls := 0, 0
 
-	runID, err := store.StartRun(ctx, pool, "refund", map[string]int{"order_id": 123})
+	runID, err := store.StartRun(ctx, pool, uniqueKey(t), "refund", map[string]int{"order_id": 123})
 	if err != nil {
 		t.Fatal(err)
 	}

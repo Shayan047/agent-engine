@@ -2,16 +2,24 @@ package store
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
+
+// uniqueKey makes an idempotency key no earlier test run has used: the test
+// database keeps its rows between runs, so a fixed key would find old runs.
+func uniqueKey(t *testing.T) string {
+	return fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
+}
 
 func TestStartRun(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := testPool(t)
 
-	runID, err := StartRun(ctx, pool, "refund", map[string]int{"order_id": 123})
+	runID, err := StartRun(ctx, pool, uniqueKey(t), "refund", map[string]int{"order_id": 123})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,6 +38,51 @@ func TestStartRun(t *testing.T) {
 	}
 	if len(history) != 1 || history[0].Seq != 1 || history[0].Type != "RunStarted" {
 		t.Fatalf("history = %+v, want exactly [#1 RunStarted]", history)
+	}
+}
+
+// 10 retries of the SAME request arrive at the same moment (the shop timed
+// out and retried while the first was still in flight). With the UNIQUE key
+// deciding inside Postgres, all 10 get the same run id: one run, one
+// RunStarted, so one refund. With "SELECT first, insert if missing" several
+// of them would see "missing" and create their own run.
+func TestStartRunSameKeySameRun(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	key := uniqueKey(t)
+
+	ids := make([]int64, 10)
+	var wg sync.WaitGroup
+	for i := range ids {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, err := StartRun(ctx, pool, key, "refund", map[string]int{"order_id": 123})
+			if err != nil {
+				t.Error(err)
+			}
+			ids[i] = id // each goroutine writes only its own slot: no clash
+		}()
+	}
+	wg.Wait()
+
+	for _, id := range ids {
+		if id != ids[0] {
+			t.Fatalf("ids = %v, want all the same", ids)
+		}
+	}
+	var runs, events int
+	pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE idempotency_key = $1`, key).Scan(&runs)
+	pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE run_id = $1`, ids[0]).Scan(&events)
+	if runs != 1 || events != 1 {
+		t.Fatalf("%d runs and %d events for one key; want 1 and 1", runs, events)
+	}
+
+	// A DIFFERENT request (another order) is never blocked by this key.
+	other, err := StartRun(ctx, pool, key+"-other-order", "refund", map[string]int{"order_id": 456})
+	if err != nil || other == ids[0] {
+		t.Fatalf("different key: id %d, err %v; want a new run", other, err)
 	}
 }
 

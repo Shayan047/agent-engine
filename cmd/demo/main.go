@@ -2,6 +2,7 @@
 // can watch the runs/events tables (e.g. in DBeaver) between commands:
 //
 //	go run ./cmd/demo start                      → creates a run, prints its id
+//	go run ./cmd/demo start refund-order-123     → same key twice → same run id
 //	go run ./cmd/demo run 1 --crash-after refund → runs the agent, dies after "refund"
 //	go run ./cmd/demo run 1                      → a NEW process resumes run 1
 //	go run ./cmd/demo run 1 --with-fraud-check   → "new code" with an extra step
@@ -16,6 +17,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/Shayan047/agent-engine/internal/agents"
 	"github.com/Shayan047/agent-engine/internal/db"
@@ -25,7 +27,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: demo start | demo run <run_id> [--crash-after <step> | --with-fraud-check]")
+		log.Fatal("usage: demo start [idempotency_key] | demo run <run_id> [--crash-after <step> | --with-fraud-check]")
 	}
 	ctx := context.Background()
 	pool, err := db.Connect(ctx, db.DefaultURL)
@@ -39,11 +41,17 @@ func main() {
 
 	switch os.Args[1] {
 	case "start":
-		runID, err := store.StartRun(ctx, pool, "refund", map[string]int{"order_id": 123})
+		// The shop's idempotency key. Without one we make a fresh key, so
+		// every plain `start` is a new request (a new run).
+		key := fmt.Sprintf("demo-%d", time.Now().UnixNano())
+		if len(os.Args) >= 3 {
+			key = os.Args[2] // a retry: send the SAME key again
+		}
+		runID, err := store.StartRun(ctx, pool, key, "refund", map[string]int{"order_id": 123})
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("✅ run %d started (runs row + event #1 RunStarted)\n", runID)
+		fmt.Printf("✅ key %q → run %d\n", key, runID)
 		fmt.Printf("📨 reply to the shop: {\"run_id\": %d}\n", runID)
 
 	case "run":

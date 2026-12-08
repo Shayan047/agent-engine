@@ -13,7 +13,7 @@ func TestExecuteCompletesOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := testPool(t)
-	runID, _ := store.StartRun(ctx, pool, "refund", map[string]int{"order_id": 123})
+	runID, _ := store.StartRun(ctx, pool, uniqueKey(t), "refund", map[string]int{"order_id": 123})
 
 	calls := 0
 	agent := func(ctx context.Context, r *Run) error {
@@ -46,7 +46,7 @@ func TestExecuteTemporaryVsPermanentFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pool := testPool(t)
-	runID, _ := store.StartRun(ctx, pool, "refund", map[string]int{"order_id": 123})
+	runID, _ := store.StartRun(ctx, pool, uniqueKey(t), "refund", map[string]int{"order_id": 123})
 	errMailDown := errors.New("mail server down")
 
 	// Old code: decide + refund succeed, then email fails temporarily.

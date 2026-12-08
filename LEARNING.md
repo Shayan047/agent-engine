@@ -1,9 +1,9 @@
 # LEARNING.md
 
 ## Where we are
-- Stage: 2 — Safe tool calls (idempotency keys, outbox); plan proposed 2026-12-07, waiting for OK + "go" on 2.1 (explanation already given 12-07: reread it first)
-- Last chunk: 1.8 worker loop (stage 1 done)
-- Next: 2.1 idempotent StartRun (UNIQUE idempotency_key on runs; same key → existing run). Plan: 2.2 step keys · 2.3 fake Stripe honoring keys · 2.4 refund agent sends the key · 2.5 chaos test v1 · 2.6 outbox write · 2.7 outbox sender · 2.8 chaos test v2
+- Stage: 2 — Safe tool calls (idempotency keys, outbox)
+- Last chunk: 2.1 idempotent StartRun (done 2026-12-08). Open question: 2.1b — refuse a reused key with a DIFFERENT request (proposed, waiting for OK)
+- Next: 2.2 step keys · then 2.3 fake Stripe · 2.4 agent sends key · 2.5 chaos v1 · 2.6 outbox write · 2.7 outbox sender · 2.8 chaos v2. Stage 3 todo: lock around Migrate (parallel test packages raced on 002)
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -88,6 +88,11 @@
 
 ### Stage 2 — Safe tool calls
 - **Race (check-then-act)** — "SELECT: any run with this key? → none → INSERT" is two separate trips to Postgres; a second request's check can land in the gap and also see none → two runs (42, 43) for one order. The gap lasts until COMMIT (uncommitted rows are invisible), and retries arrive exactly when the first request is slow = gap widest. A transaction does NOT close it (not a lock). Fix: UNIQUE key — Postgres checks and writes as one action and makes a same-key insert WAIT; different keys never clash or wait
+- **Idempotent StartRun** — `INSERT … ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`: a row back = new run (write RunStarted too); NO row (`pgx.ErrNoRows`) = the insert was tried and skipped because the key exists → fetch and return the existing run, write nothing. "No row" from an INSERT means *taken*; "no row" from a SELECT means *free right now* (the racy one) — `internal/store → StartRun`
+- **Same-key insert whose owner crashes** — B waits on A's uncommitted row; A dies → Postgres discards A's row → B's insert goes through → one run (B's). A's reply was never sent, so the shop only ever knows B's id
+- **Same key, different request** — shop bug: key `refund-order-123` reused for order 124 → we return order 123's run, order 124 is never refunded and nobody is told. The engine should notice (store the request, compare it) and refuse, like Stripe does
+- **Migrate race in tests** — `go test ./...` runs each package as its own process, all calling Migrate at once: the one that checked in the gap got "already exists". Same check-then-act race; harmless (all-or-nothing, re-run passes), fix in stage 3 with a lock around Migrate
+- **`sync.WaitGroup`** — makes the test wait until all goroutines finished, like `await Promise.all` but carries no results (each goroutine writes its own slot `ids[i]`)
 - **Who decides "same request"?** — only the shop: it makes the key once per intended action and resends it on retries. Comparing `input` isn't enough (two real refunds on one order look identical). Engine compares the key text exactly
 
 ## Why we chose this
@@ -108,6 +113,10 @@
 - **Polling instead of notifications (for now)** — notifications get lost while the worker is down; polling can't miss a run because the runs table IS the to-do list. Cost: up to 1s delay and a query every second, fine at our size.
 - **Worker keeps no state in memory between passes** — everything comes from Postgres each pass, so a restarted (or different) worker resumes correctly; in-memory state dies with the process.
 - **Only one worker in stage 1** — two workers would execute the same runs (double refunds); safe concurrency needs leases (stage 3).
+- **`INSERT … ON CONFLICT DO NOTHING` instead of SELECT-then-INSERT** — check and write are one action inside Postgres, and a same-key insert in flight makes others wait. SELECT-then-INSERT is two trips: two retries arriving together both see "none" → two runs → two refunds. A transaction around them doesn't help (not a lock).
+- **Key chosen by the caller instead of matching on `input`** — only the shop knows retry vs new intent; two real refunds on one order have identical input, so matching on input would swallow the 2nd one.
+- **Retry returns the existing run id instead of an error** — the shop just needs its tracking number; an error would make it think the start failed and retry or escalate forever.
+- **Key required (empty → error) instead of optional** — an optional key gets forgotten, and then retries silently create duplicates again.
 - **Docker Postgres for tests instead of mocks** — the engine's correctness depends on real Postgres behavior (transactions, constraints); a mock would hide exactly the bugs we care about.
 
 ## Code to know
@@ -120,6 +129,7 @@
 - `internal/engine/execute.go → Execute` — refuses finished runs, resumes, runs the agent, then switch: nil → completed, ErrNonDeterminism → failed, other error → nothing (stays running).
 - `internal/store/runs.go → FinishRun` — final event + `UPDATE … WHERE status='running'` in one transaction; RowsAffected ≠ 1 → error → rollback.
 - `internal/engine/worker.go → RunWorker` — loop: find running runs → registry lookup → Execute → `select` wait-or-stop. No memory between passes.
+- `internal/store/runs.go → StartRun (ON CONFLICT)` — inserts with the key; no row back → fetch the run that owns the key and return it, writing nothing.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
@@ -127,7 +137,9 @@ Spaced repetition: each spot has a level and a due date. Correct when due → le
 Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L5 monthly (mastered, still asked). Never removed.
 
 **L0 (ask at the next quiz)**
-- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. `⚠️12-07 ⚠️12-07 ⚠️12-08`
+- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. A temporary error: Step saves nothing and returns it → **Execute** sees it and does nothing (FinishRun is NOT called at all) → next RunWorker pass (~1s) → Resume → Step redoes it. `⚠️12-07 ⚠️12-07 ⚠️12-08 ⚠️12-08`
+
+- **Same key, different request** — returning the old run hides the shop's bug (order 124 silently never refunded). Fix is in the ENGINE too, not only "the shop should send unique keys": store what the key was used for and refuse a mismatch with a clear error. `⚠️12-08`
 
 **L1 (due 2026-12-09)**
 - **`down` vs `down -v`** — `-v` deletes the volume = all data (`up` only starts Postgres; the engine's Migrate then recreates EMPTY tables). To keep data: `down` or `stop`; to test an engine restart, don't touch Docker at all. `⚠️12-06 ⚠️12-07 ✅12-08`
@@ -154,4 +166,5 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 - **"Why poll instead of using notifications?"** — A notification sent while the worker is down is gone; with polling the database table is the to-do list, so a restarted worker finds everything it missed. Production systems often combine both: a notification to wake up fast, polling as the safety net.
 - **"Walk me through a run (30s)."** — The caller's request becomes StartRun: a runs row plus a RunStarted event in one transaction, and the run id goes back. A worker polling for running runs calls Execute, which Resumes the run by loading its event history, then runs the agent code; each Step returns the saved result if that step is in history, otherwise does the work and appends an event. If the worker crashes, the next one replays from the history and continues at the first unsaved step; when the agent returns, FinishRun writes RunCompleted and the status in one transaction.
 - **"At-least-once or at-most-once?"** — We save after the work, so a crash in between repeats it: at-least-once. Saving first would risk never doing it: at-most-once. We pick at-least-once and make repeats harmless with idempotency keys, which gives effectively-exactly-once.
+- **"How do you make 'create' idempotent?"** — The client sends a key per intended action and reuses it on retries; a UNIQUE column plus `INSERT … ON CONFLICT DO NOTHING` lets the database decide atomically, so a retry gets the existing resource back. Never check-then-insert: two concurrent retries both pass the check.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.
