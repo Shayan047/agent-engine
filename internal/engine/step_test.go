@@ -54,7 +54,7 @@ var errCrash = errors.New("worker crashed")
 
 // refundAgent is the agent code. It always runs from the top.
 func refundAgent(ctx context.Context, r *Run, tools *fakeTools) (string, Refund, error) {
-	decision, err := Step(ctx, r, "decide", func(ctx context.Context) (string, error) {
+	decision, err := Step(ctx, r, "decide", func(ctx context.Context, _ string) (string, error) {
 		tools.llmCalls++
 		answer := "approve"
 		if tools.llmCalls > 1 {
@@ -67,7 +67,7 @@ func refundAgent(ctx context.Context, r *Run, tools *fakeTools) (string, Refund,
 		return "", Refund{}, err
 	}
 	tools.log("  decide = %q", decision)
-	refund, err := Step(ctx, r, "refund", func(ctx context.Context) (Refund, error) {
+	refund, err := Step(ctx, r, "refund", func(ctx context.Context, _ string) (Refund, error) {
 		tools.stripeCalls++
 		tools.log("    🔴 fake Stripe called for real (call #%d) → refund $50", tools.stripeCalls)
 		return Refund{ID: "re_abc", Amount: 50}, nil
@@ -76,7 +76,7 @@ func refundAgent(ctx context.Context, r *Run, tools *fakeTools) (string, Refund,
 		return "", Refund{}, err
 	}
 	tools.log("  refund = %+v", refund)
-	_, err = Step(ctx, r, "email", func(ctx context.Context) (bool, error) {
+	_, err = Step(ctx, r, "email", func(ctx context.Context, _ string) (bool, error) {
 		tools.emailCalls++
 		if tools.emailFails {
 			tools.log("    🔴 fake email called for real (call #%d) → 💥 worker crashes", tools.emailCalls)
@@ -160,15 +160,15 @@ func TestReplayDetectsChangedCode(t *testing.T) {
 
 	// Old code: decide, refund. Both saved.
 	r1, _ := Resume(ctx, pool, runID)
-	Step(ctx, r1, "decide", func(context.Context) (string, error) { return "approve", nil })
-	Step(ctx, r1, "refund", func(context.Context) (string, error) { stripeCalls++; return "re_abc", nil })
+	Step(ctx, r1, "decide", func(context.Context, string) (string, error) { return "approve", nil })
+	Step(ctx, r1, "refund", func(context.Context, string) (string, error) { stripeCalls++; return "re_abc", nil })
 
 	// New code: decide, fraud_check, refund.
 	r2, _ := Resume(ctx, pool, runID)
-	if _, err := Step(ctx, r2, "decide", func(context.Context) (string, error) { return "approve", nil }); err != nil {
+	if _, err := Step(ctx, r2, "decide", func(context.Context, string) (string, error) { return "approve", nil }); err != nil {
 		t.Fatalf("decide should still replay fine: %v", err)
 	}
-	_, err = Step(ctx, r2, "fraud_check", func(context.Context) (string, error) { fraudCalls++; return "ok", nil })
+	_, err = Step(ctx, r2, "fraud_check", func(context.Context, string) (string, error) { fraudCalls++; return "ok", nil })
 	if !errors.Is(err, ErrNonDeterminism) {
 		t.Fatalf("want ErrNonDeterminism, got %v", err)
 	}
@@ -181,4 +181,54 @@ func TestReplayDetectsChangedCode(t *testing.T) {
 	if len(history) != 3 {
 		t.Fatalf("history has %d events, want 3 (nothing new written)", len(history))
 	}
+}
+
+// The worker crashes INSIDE the refund step (Stripe was called, nothing was
+// saved). The next execution redoes the step, and must hand the work the SAME
+// key as the first try: that is what lets Stripe recognise the repeat.
+// Another run's refund (same position) must get a different key.
+func TestStepKeyIsStable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	errCrashMidStep := errors.New("crash after Stripe, before the save")
+
+	var keys []string // the key each refund attempt was given
+	refundAgent := func(r *Run, crash bool) error {
+		if _, err := Step(ctx, r, "decide", func(context.Context, string) (string, error) { return "approve", nil }); err != nil {
+			return err
+		}
+		_, err := Step(ctx, r, "refund", func(_ context.Context, key string) (string, error) {
+			keys = append(keys, key)
+			if crash {
+				return "", errCrashMidStep
+			}
+			return "re_abc", nil
+		})
+		return err
+	}
+
+	runID, _ := store.StartRun(ctx, pool, uniqueKey(t), "refund", map[string]int{"order_id": 123})
+	r1, _ := Resume(ctx, pool, runID)
+	if err := refundAgent(r1, true); !errors.Is(err, errCrashMidStep) {
+		t.Fatalf("execution 1: want the crash, got %v", err)
+	}
+	r2, _ := Resume(ctx, pool, runID) // a new execution, as after a restart
+	if err := refundAgent(r2, false); err != nil {
+		t.Fatalf("execution 2: %v", err)
+	}
+
+	want := fmt.Sprintf("run%d-step2", runID)
+	if len(keys) != 2 || keys[0] != want || keys[1] != want {
+		t.Fatalf("refund keys = %v, want [%s %s]", keys, want, want)
+	}
+
+	// A different run: same step position, different key.
+	otherID, _ := store.StartRun(ctx, pool, uniqueKey(t)+"-other", "refund", map[string]int{"order_id": 456})
+	r3, _ := Resume(ctx, pool, otherID)
+	refundAgent(r3, false)
+	if keys[2] == want {
+		t.Fatalf("run %d reused run %d's key %q", otherID, runID, want)
+	}
+	t.Logf("keys: %v", keys)
 }

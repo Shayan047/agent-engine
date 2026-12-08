@@ -55,8 +55,11 @@ func Resume(ctx context.Context, pool *pgxpool.Pool, runID int64) (*Run, error) 
 // the Nth saved step. If it was saved, `work` is NOT called (no second LLM
 // call, no second Stripe refund) and the saved result is returned instead.
 //
+// work receives the step's idempotency key (e.g. "run42-step2"), to pass on
+// to any outside service that supports one (Stripe's Idempotency-Key).
+//
 // (Go methods can't have type parameters, so this is a function taking r.)
-func Step[T any](ctx context.Context, r *Run, name string, work func(context.Context) (T, error)) (T, error) {
+func Step[T any](ctx context.Context, r *Run, name string, work func(ctx context.Context, key string) (T, error)) (T, error) {
 	var zero T
 	i := r.cursor
 	r.cursor++
@@ -82,7 +85,13 @@ func Step[T any](ctx context.Context, r *Run, name string, work func(context.Con
 
 	// Live: do the work for real. If it fails, nothing is saved, so the
 	// next execution will try this step again.
-	result, err := work(ctx)
+	//
+	// The key is built ONLY from things every execution agrees on: the run id
+	// and this step's position. A crash before the save → the next execution
+	// (any worker) redoes this step with the SAME key, so the outside world
+	// can recognise the repeat. A random id would be new each time: useless.
+	key := fmt.Sprintf("run%d-step%d", r.ID, i+1)
+	result, err := work(ctx, key)
 	if err != nil {
 		return zero, err
 	}

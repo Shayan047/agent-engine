@@ -18,7 +18,7 @@ func TestExecuteCompletesOnce(t *testing.T) {
 	calls := 0
 	agent := func(ctx context.Context, r *Run) error {
 		calls++
-		_, err := Step(ctx, r, "decide", func(context.Context) (string, error) { return "approve", nil })
+		_, err := Step(ctx, r, "decide", func(context.Context, string) (string, error) { return "approve", nil })
 		return err
 	}
 
@@ -51,9 +51,9 @@ func TestExecuteTemporaryVsPermanentFailure(t *testing.T) {
 
 	// Old code: decide + refund succeed, then email fails temporarily.
 	oldCode := func(ctx context.Context, r *Run) error {
-		Step(ctx, r, "decide", func(context.Context) (string, error) { return "approve", nil })
-		Step(ctx, r, "refund", func(context.Context) (string, error) { return "re_abc", nil })
-		_, err := Step(ctx, r, "email", func(context.Context) (bool, error) { return false, errMailDown })
+		Step(ctx, r, "decide", func(context.Context, string) (string, error) { return "approve", nil })
+		Step(ctx, r, "refund", func(context.Context, string) (string, error) { return "re_abc", nil })
+		_, err := Step(ctx, r, "email", func(context.Context, string) (bool, error) { return false, errMailDown })
 		return err
 	}
 	if err := Execute(ctx, pool, runID, oldCode); !errors.Is(err, errMailDown) {
@@ -65,8 +65,8 @@ func TestExecuteTemporaryVsPermanentFailure(t *testing.T) {
 
 	// New code with an inserted step: permanent failure.
 	newCode := func(ctx context.Context, r *Run) error {
-		Step(ctx, r, "decide", func(context.Context) (string, error) { return "approve", nil })
-		_, err := Step(ctx, r, "fraud_check", func(context.Context) (string, error) { return "ok", nil })
+		Step(ctx, r, "decide", func(context.Context, string) (string, error) { return "approve", nil })
+		_, err := Step(ctx, r, "fraud_check", func(context.Context, string) (string, error) { return "ok", nil })
 		return err
 	}
 	if err := Execute(ctx, pool, runID, newCode); !errors.Is(err, ErrNonDeterminism) {

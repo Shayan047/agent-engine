@@ -22,10 +22,10 @@ func TestWorkerPicksUpAndRetries(t *testing.T) {
 	agentName := fmt.Sprintf("worker-test-%d", time.Now().UnixNano())
 	var emailAttempts atomic.Int32 // shared between goroutines, so atomic
 	agent := func(ctx context.Context, r *Run) error {
-		if _, err := Step(ctx, r, "decide", func(context.Context) (string, error) { return "approve", nil }); err != nil {
+		if _, err := Step(ctx, r, "decide", func(context.Context, string) (string, error) { return "approve", nil }); err != nil {
 			return err
 		}
-		_, err := Step(ctx, r, "email", func(context.Context) (bool, error) {
+		_, err := Step(ctx, r, "email", func(context.Context, string) (bool, error) {
 			if emailAttempts.Add(1) == 1 {
 				return false, errors.New("mail server down") // first try fails
 			}

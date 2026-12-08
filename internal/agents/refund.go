@@ -21,7 +21,7 @@ type RefundOptions struct {
 // A 🔴 line means the outside world was really called; no 🔴 = from the diary.
 func Refund(o RefundOptions) engine.AgentFunc {
 	return func(ctx context.Context, r *engine.Run) error {
-		decision, err := engine.Step(ctx, r, "decide", func(ctx context.Context) (string, error) {
+		decision, err := engine.Step(ctx, r, "decide", func(ctx context.Context, _ string) (string, error) {
 			o.wait("asking the LLM")
 			fmt.Println("   🔴 LLM (fake) → \"approve\"")
 			return "approve", nil
@@ -36,7 +36,7 @@ func Refund(o RefundOptions) engine.AgentFunc {
 		}
 
 		if o.FraudCheck {
-			if _, err := engine.Step(ctx, r, "fraud_check", func(ctx context.Context) (string, error) {
+			if _, err := engine.Step(ctx, r, "fraud_check", func(ctx context.Context, _ string) (string, error) {
 				fmt.Println("   🔴 fraud check (fake) → ok")
 				return "ok", nil
 			}); err != nil {
@@ -44,9 +44,9 @@ func Refund(o RefundOptions) engine.AgentFunc {
 			}
 		}
 
-		refundID, err := engine.Step(ctx, r, "refund", func(ctx context.Context) (string, error) {
+		refundID, err := engine.Step(ctx, r, "refund", func(ctx context.Context, key string) (string, error) {
 			o.wait("calling Stripe")
-			fmt.Println("   🔴 Stripe (fake) → refunded $50, id re_abc")
+			fmt.Printf("   🔴 Stripe (fake) → refunded $50, id re_abc (idempotency key %s)\n", key)
 			return "re_abc", nil
 		})
 		if err != nil {
@@ -55,7 +55,7 @@ func Refund(o RefundOptions) engine.AgentFunc {
 		fmt.Printf("✔ run %d: refund = %q\n", r.ID, refundID)
 		o.crashIf("refund")
 
-		if _, err := engine.Step(ctx, r, "email", func(ctx context.Context) (bool, error) {
+		if _, err := engine.Step(ctx, r, "email", func(ctx context.Context, _ string) (bool, error) {
 			o.wait("sending the email")
 			fmt.Println("   🔴 email (fake) → sent")
 			return true, nil
