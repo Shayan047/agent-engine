@@ -3,24 +3,41 @@ package agents
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"time"
 
 	"github.com/Shayan047/agent-engine/internal/engine"
+	"github.com/Shayan047/agent-engine/internal/fakestripe"
 )
+
+// ErrSimulatedCrash is returned by a step that "crashes" halfway: the outside
+// world was already called, but the step fails before Step can save it. For
+// the diary that's the same as a real crash: nothing saved.
+var ErrSimulatedCrash = errors.New("agents: simulated crash inside a step")
 
 // RefundOptions tweak the fake refund agent for demos.
 type RefundOptions struct {
-	StepDelay  time.Duration // pause inside each step, so you have time to kill the process
-	CrashAfter string        // demo only: exit the process right after this step is saved
-	FraudCheck bool          // demo only: "new code" with an extra step (non-determinism)
+	Stripe      *fakestripe.Stripe // where refunds really happen (remembers keys)
+	StepDelay   time.Duration      // pause inside each step, so you have time to kill the process
+	CrashAfter  string             // demo only: exit the process right after this step is saved
+	CrashInside string             // demo only: "refund" = fail after Stripe refunded, before the save
+	FraudCheck  bool               // demo only: "new code" with an extra step (non-determinism)
 }
 
 // Refund returns the refund agent: decide → (fraud_check) → refund → email.
 // A 🔴 line means the outside world was really called; no 🔴 = from the diary.
 func Refund(o RefundOptions) engine.AgentFunc {
 	return func(ctx context.Context, r *engine.Run) error {
+		var in struct {
+			OrderID int64 `json:"order_id"`
+		}
+		if err := json.Unmarshal(r.Input, &in); err != nil {
+			return fmt.Errorf("refund agent: bad input %s: %w", r.Input, err)
+		}
+
 		decision, err := engine.Step(ctx, r, "decide", func(ctx context.Context, _ string) (string, error) {
 			o.wait("asking the LLM")
 			fmt.Println("   🔴 LLM (fake) → \"approve\"")
@@ -46,8 +63,21 @@ func Refund(o RefundOptions) engine.AgentFunc {
 
 		refundID, err := engine.Step(ctx, r, "refund", func(ctx context.Context, key string) (string, error) {
 			o.wait("calling Stripe")
-			fmt.Printf("   🔴 Stripe (fake) → refunded $50, id re_abc (idempotency key %s)\n", key)
-			return "re_abc", nil
+			// Step's key goes to Stripe. A redo of this step (after a crash)
+			// sends the SAME key, so Stripe returns the first refund instead
+			// of moving money again.
+			id, err := o.Stripe.Refund(ctx, key, in.OrderID, 5000) // $50.00
+			if err != nil {
+				return "", err
+			}
+			n, _ := o.Stripe.RefundCount(ctx, in.OrderID)
+			fmt.Printf("   🔴 Stripe (fake) → %s for order %d, key %s · money moved for this order: %d time(s)\n",
+				id, in.OrderID, key, n)
+			if o.CrashInside == "refund" {
+				fmt.Println("💥 simulated crash INSIDE refund: Stripe refunded, nothing saved yet")
+				return "", ErrSimulatedCrash
+			}
+			return id, nil
 		})
 		if err != nil {
 			return err

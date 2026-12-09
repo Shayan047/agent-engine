@@ -11,6 +11,7 @@ import (
 	"github.com/Shayan047/agent-engine/internal/agents"
 	"github.com/Shayan047/agent-engine/internal/db"
 	"github.com/Shayan047/agent-engine/internal/engine"
+	"github.com/Shayan047/agent-engine/internal/fakestripe"
 )
 
 func main() {
@@ -29,9 +30,14 @@ func main() {
 		log.Fatal(err)
 	}
 
+	stripe, err := fakestripe.New(ctx, pool)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	// The recipes this worker knows. Steps take 2s so you can kill it mid-run.
 	registry := engine.Registry{
-		"refund": agents.Refund(agents.RefundOptions{StepDelay: 2 * time.Second}),
+		"refund": agents.Refund(agents.RefundOptions{Stripe: stripe, StepDelay: 2 * time.Second}),
 	}
 
 	// No Ctrl+C handling on purpose: Ctrl+C kills the process instantly,

@@ -22,9 +22,10 @@ var ErrNonDeterminism = errors.New("engine: agent code does not match the run's 
 type Run struct {
 	pool    *pgxpool.Pool
 	ID      int64
-	saved   []store.Event // the run's StepCompleted events, in order
-	cursor  int           // how many Step calls this execution has made so far
-	lastSeq int           // highest event seq in the diary; next save is lastSeq+1
+	Input   json.RawMessage // what the run was started with, e.g. {"order_id": 123}
+	saved   []store.Event   // the run's StepCompleted events, in order
+	cursor  int             // how many Step calls this execution has made so far
+	lastSeq int             // highest event seq in the diary; next save is lastSeq+1
 }
 
 // stepPayload is what a StepCompleted event stores: which step, and its result.
@@ -41,7 +42,10 @@ func Resume(ctx context.Context, pool *pgxpool.Pool, runID int64) (*Run, error) 
 	}
 	r := &Run{pool: pool, ID: runID}
 	for _, ev := range history {
-		if ev.Type == "StepCompleted" {
+		switch ev.Type {
+		case "RunStarted": // event #1 holds the run's input (the ingredients)
+			r.Input = ev.Payload
+		case "StepCompleted":
 			r.saved = append(r.saved, ev)
 		}
 		r.lastSeq = ev.Seq

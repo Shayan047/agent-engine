@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 2 — Safe tool calls (idempotency keys, outbox)
-- Last chunk: 2.3 fake Stripe that remembers keys (done 2026-12-08)
-- Next: 2.4 agent sends key · 2.5 chaos v1 · 2.6 outbox write · 2.7 outbox sender · 2.8 chaos v2. Stage 3 todo: lock around Migrate (parallel test packages raced on 002)
+- Last chunk: 2.4 refund agent sends the key to fake Stripe (done 2026-12-09)
+- Next: 2.5 chaos test v1 · 2.6 outbox write · 2.7 outbox sender · 2.8 chaos v2. Stage 3 todo: lock around Migrate (parallel test packages raced on 002)
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -105,6 +105,11 @@
 - **The fake must never join our transaction** — if one tx held both the fake refund and our event, a crash would roll BOTH back → the test always shows one refund and passes. Real Stripe's refund went over the network and can't be rolled back → in real life: two refunds. A fake that's safer than reality gives false confidence
 - **Identity gaps** — an INSERT takes the next id BEFORE the conflict check; a skipped insert (ON CONFLICT), a rollback or a crash burns that number forever (re_9, then re_12). Postgres never gives numbers back, or every insert would have to wait for the one before it. Ids are unique and increasing, NOT gap-free → never count with ids, use count(*)
 - **Key expiry** — Stripe remembers keys ~24h. A run resumed 3 days after crashing INSIDE the refund sends an expired key → Stripe treats it as new → 2nd refund. Can't force a retry within 24h (everything may be down). Protection: know WHEN the step was first attempted (intent-first gives a timestamp); if older than the key window, check the real state first ("is there already a refund for this order?") or stop and ask a human (stage 4)
+- **Refund step sends the key (2.4)** — the refund work calls `stripe.Refund(ctx, key, order, 5000)` and returns Stripe's id. Crash after Stripe, before the save → replay redoes the step with the SAME key → Stripe returns the first `re_N`, no new money → diary saves it. Stage-1 gap closed for Stripe — `internal/agents/refund.go → Refund`
+- **Run input** — Resume keeps event #1 `RunStarted`'s payload as `r.Input`; the agent reads `order_id` from it. Not intent-first: it's the run's starting data, steps are still saved only after they finish — `internal/engine → Resume`
+- **Called twice ≠ refunded twice** — after a crash inside the step, Stripe IS called again (the diary has no record), but the key makes Stripe return the saved refund: money moves once. Our worker can't even tell a fresh refund from a replayed answer (real Stripe adds an `Idempotent-Replayed` header). The key doesn't stop repeats, it makes them harmless: at-least-once calls + idempotent receiver = effectively once
+- **Tools without keys (email)** — crash inside the email step → replay sends it again, and the provider can't tell a repeat from a new email. The key trick needs the RECEIVER to remember keys; if it can't, the repeat can't be made harmless → outbox (2.6/2.7)
+- **Simulated crash inside a step** — the demo/test fail the step right after the outside call (`ErrSimulatedCrash`); for the diary that equals a crash (nothing saved). Real process kills: 2.5
 - **Money in cents** — store 5000, not 50.00: floats can't hold 0.10 exactly and rounding errors pile up
 - **`_` parameter** — receive a value but don't use it (`func(ctx context.Context, _ string)`); Go rejects unused variables, not `_`
 - **`sync.WaitGroup`** — makes the test wait until all goroutines finished, like `await Promise.all` but carries no results (each goroutine writes its own slot `ids[i]`)
@@ -131,6 +136,8 @@
 - **`INSERT … ON CONFLICT DO NOTHING` instead of SELECT-then-INSERT** — check and write are one action inside Postgres, and a same-key insert in flight makes others wait. SELECT-then-INSERT is two trips: two retries arriving together both see "none" → two runs → two refunds. A transaction around them doesn't help (not a lock).
 - **Key chosen by the caller instead of matching on `input`** — only the shop knows retry vs new intent; two real refunds on one order have identical input, so matching on input would swallow the 2nd one.
 - **Retry returns the existing run id instead of an error** — the shop just needs its tracking number; an error would make it think the start failed and retry or escalate forever.
+- **Demo key derived from the order (`refund-order-<id>`) instead of a free-form key** — a retry of the same order then sends the same key AND the same input; a hand-typed key with a different input would trip ErrKeyReused.
+- **Simulate the inside-the-step crash by failing the step instead of os.Exit in the test** — the test process can't kill itself and keep checking; failing right after Stripe leaves the diary exactly as a crash would. Real kills come in the chaos test (2.5).
 - **Fake Stripe with its own table and its own queries instead of sharing our transaction** — real Stripe can't be rolled back by our Postgres; a fake inside our tx would undo its refund on a crash and hide double refunds the real world would have.
 - **Fake Stripe as a table in Postgres instead of a separate HTTP server** — its memory must survive killing the worker (chaos test 2.5); a table does that with a few lines. Cost: no real network failures (slow/lost replies) — add later if needed.
 - **Step key = run id + position instead of a random UUID** — a UUID is new on every execution, so the retry after a crash looks like a new request → Stripe refunds again. Run id + position are the same on every execution and every worker.
@@ -152,6 +159,7 @@
 - `internal/store/runs.go → StartRun (ON CONFLICT)` — inserts with the key; no row back → fetch the run that owns the key, compare agent + input: same → return its id, different → `ErrKeyReused`. Writes nothing in either case.
 - `internal/engine/step.go → Step (key)` — `key := run<id>-step<i+1>`, built only in the live branch, handed to work. Replayed steps never build one (their work doesn't run).
 - `internal/fakestripe/fakestripe.go → Refund` — insert with the key; no row back → compare order + amount: same → return the first refund id, different → `ErrKeyReused`.
+- `internal/agents/refund.go → Refund (refund step)` — sends Step's key to `stripe.Refund`, returns Stripe's id; `CrashInside` fails right after Stripe answered, before Step can save.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
@@ -162,7 +170,7 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 - **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. A temporary error: Step saves nothing and returns it → **Execute** sees it and does nothing (FinishRun is NOT called at all) → next RunWorker pass (~1s) → Resume → Step redoes it. Finding run 42 = **RunWorker** (via ListRunning). Skipping the refund = **Step**, NOT the agent code (the agent code only lists the steps). Step keys: **Step BUILDS** the key, the **work function** (agent developer's code) SENDS it to Stripe — same split: Step decides, work acts. `⚠️12-07 ⚠️12-07 ⚠️12-08 ⚠️12-08 ⚠️12-08 ❌12-08`
 
 
-- **Our transaction can't undo the outside world** — a DB rollback undoes our rows, never a refund Stripe already made; that's why the gap between "Stripe refunded" and "our event saved" exists at all, and why only an idempotency key (not a transaction) makes the repeat safe. (Rephrased 12-08: ask about this core idea, not about the fake's internals.) `⚠️12-08`
+- **Our transaction can't undo the outside world** — a DB rollback undoes our rows, never a refund Stripe already made; that's why the gap between "Stripe refunded" and "our event saved" exists at all, and why only an idempotency key (not a transaction) makes the repeat safe. (Rephrased 12-08: ask about this core idea, not about the fake's internals.) Scenario: BEGIN → call Stripe (money leaves) → crash before COMMIT → our rollback erases OUR event only → replay calls Stripe again → without a key, a 2nd refund. One transaction can't replace the key; it also holds a DB connection open during a slow network call. `⚠️12-08 ⚠️12-09`
 - **Key expiry** — expired key → Stripe sees a "new" refund → 2nd refund. "Retry within 24h" can't be guaranteed (workers down all weekend). Fix: know when the step was first attempted; if past the window, check the real state before acting, or stop and ask a human. `⚠️12-08`
 
 **L2 (due 2026-12-11)**
@@ -197,4 +205,5 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 - **"How do you pick idempotency keys inside a durable workflow?"** — Derive them from things every re-execution agrees on, like run id + step position, never from time or random ids; then a step redone after a crash sends the same key and the provider deduplicates it.
 - **"Are Postgres sequences gap-free?"** — No: an insert takes its number before it knows it will succeed, and rolled-back or skipped inserts never give it back, because returning numbers would force every insert to wait for the previous one. Ids are unique and increasing; count with count(*).
 - **"Why must a test fake behave like the real service?"** — A fake that's safer than reality (e.g. inside your DB transaction, so a crash undoes its side effect) makes tests pass for a reason that doesn't exist in production.
+- **"Can you get exactly-once calls to an external API?"** — Not the calls: a crash between the call and recording it forces a retry, so calls are at-least-once. What you can get is an exactly-once effect: send a stable idempotency key so the provider turns the repeat into a no-op and returns the original result.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.
