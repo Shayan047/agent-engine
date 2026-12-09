@@ -86,15 +86,17 @@ func Refund(o RefundOptions) engine.AgentFunc {
 		fmt.Printf("✔ run %d: refund = %q\n", r.ID, refundID)
 		o.crashIf("refund")
 
-		if _, err := engine.Step(ctx, r, "email", func(ctx context.Context, _ string) (bool, error) {
-			o.wait("sending the email")
-			fmt.Println("   🔴 email (fake) → sent")
-			o.replyTime() // the email is out; the provider's "ok" is still on its way back
-			return true, nil
-		}); err != nil {
+		// Email has no idempotency key, so the step doesn't send it: it writes
+		// "please send this" into the outbox, in one transaction with the
+		// step's event. Exactly one row, however often the run is repeated.
+		outboxID, err := engine.Enqueue(ctx, r, "email", "email", map[string]any{
+			"order_id": in.OrderID,
+			"text":     fmt.Sprintf("Your refund %s of $50 is on its way", refundID),
+		})
+		if err != nil {
 			return err
 		}
-		fmt.Printf("✔ run %d: email = sent\n", r.ID)
+		fmt.Printf("✔ run %d: email queued in the outbox (row %d)\n", r.ID, outboxID)
 		o.crashIf("email")
 		return nil
 	}

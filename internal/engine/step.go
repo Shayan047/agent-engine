@@ -70,21 +70,7 @@ func Step[T any](ctx context.Context, r *Run, name string, work func(ctx context
 
 	// Replay: this step already happened before the crash.
 	if i < len(r.saved) {
-		var p stepPayload
-		if err := json.Unmarshal(r.saved[i].Payload, &p); err != nil {
-			return zero, fmt.Errorf("engine: step %q: bad saved payload: %w", name, err)
-		}
-		// Position says WHICH saved step this is; the name checks it's the
-		// step the code thinks it is. Mismatch → the code changed: stop.
-		if p.Name != name {
-			return zero, fmt.Errorf("%w: run %d, step %d: code asks for %q but history has %q",
-				ErrNonDeterminism, r.ID, i+1, name, p.Name)
-		}
-		var result T
-		if err := json.Unmarshal(p.Result, &result); err != nil {
-			return zero, fmt.Errorf("engine: step %q: decode saved result: %w", name, err)
-		}
-		return result, nil
+		return replay[T](r, i, name)
 	}
 
 	// Live: do the work for real. If it fails, nothing is saved, so the
@@ -113,5 +99,25 @@ func Step[T any](ctx context.Context, r *Run, name string, work func(ctx context
 		return zero, err
 	}
 	r.lastSeq = seq
+	return result, nil
+}
+
+// replay returns saved step i's result, without doing any work.
+func replay[T any](r *Run, i int, name string) (T, error) {
+	var zero T
+	var p stepPayload
+	if err := json.Unmarshal(r.saved[i].Payload, &p); err != nil {
+		return zero, fmt.Errorf("engine: step %q: bad saved payload: %w", name, err)
+	}
+	// Position says WHICH saved step this is; the name checks it's the
+	// step the code thinks it is. Mismatch → the code changed: stop.
+	if p.Name != name {
+		return zero, fmt.Errorf("%w: run %d, step %d: code asks for %q but history has %q",
+			ErrNonDeterminism, r.ID, i+1, name, p.Name)
+	}
+	var result T
+	if err := json.Unmarshal(p.Result, &result); err != nil {
+		return zero, fmt.Errorf("engine: step %q: decode saved result: %w", name, err)
+	}
 	return result, nil
 }

@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 2 — Safe tool calls (idempotency keys, outbox)
-- Last chunk: 2.5 chaos test v1 (done 2026-12-09)
-- Next: 2.6 outbox write · 2.7 outbox sender · 2.8 chaos v2. Stage 3 todo: lock around Migrate (parallel test packages raced on 002)
+- Last chunk: 2.6 outbox write (done 2026-12-09)
+- Next: 2.7 outbox sender · 2.8 chaos v2. Stage 3 todo: lock around Migrate (parallel test packages raced on 002 and 003)
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -116,6 +116,12 @@
 - **Kill timing must let work happen** — kills every 10 ms land while the worker is still starting (launch + connect + migrate > 10 ms) → zero steps, the calm worker finishes everything → green, tested nothing. Kills must land WHILE work is happening
 - **Duplicate emails found by chaos** — typical run: Stripe called 11–14×, money moved 10×, emails 10–11× for 10 runs. The key protects Stripe; email has no key, so a kill after sending repeats it. Logged, not yet asserted
 - **`os/exec`** — start another program (`cmd.Start`), kill it (`cmd.Process.Kill`, instant, no cleanup), wait for it (`cmd.Wait`). Worker settings via env vars: STEP_DELAY, POLL_EVERY, AGENT_NAME (own name = ignores every other run)
+- **Transactional outbox** — for a side effect the receiver can't deduplicate (email), the step doesn't DO it: it writes "please deliver this" into `outbox` in ONE transaction with its StepCompleted event. Both rows are in OUR Postgres, so the transaction really is all-or-nothing (unlike Stripe + save). Real-world: order + "OrderCreated" message in one tx, a relay (e.g. Debezium) publishes to Kafka — `internal/engine → Enqueue`
+- **Exactly one outbox row per email step** — crash before COMMIT → neither row → replay enqueues again → 1. After COMMIT → replay skips → 1. Stale worker → its INSERT of event #N hits the unique `(run_id, seq)` (NOT select-first) → ErrConflict → deferred Rollback takes its outbox row too ("ride-along")
+- **Outbox delivery is still at-least-once** — the sender can crash between "sent" and "marked sent" → resends. What the outbox buys: duplicates only from ONE known place (the sender), never from run replays or stale workers, plus a stable id (the row id) the receiver can use: idempotent consumer / inbox pattern, or the email `Message-ID` header
+- **Every arrow needs a side that remembers ids** — our engine remembers the shop's keys (we're a service), Stripe remembers ours (we're a client), a Kafka consumer remembers message ids
+- **Decoupling** — sender down for a day → runs still complete (their job was only to write the to-do row), emails just wait in the outbox. Old design: provider down → email step fails → run stays running and is retried every pass for a day
+- **`EnqueueOutbox` takes `pgx.Tx`, not the pool** — the signature makes "outbox row outside a transaction" impossible to write — `internal/store → EnqueueOutbox`
 - **Money in cents** — store 5000, not 50.00: floats can't hold 0.10 exactly and rounding errors pile up
 - **`_` parameter** — receive a value but don't use it (`func(ctx context.Context, _ string)`); Go rejects unused variables, not `_`
 - **`sync.WaitGroup`** — makes the test wait until all goroutines finished, like `await Promise.all` but carries no results (each goroutine writes its own slot `ids[i]`)
@@ -142,6 +148,8 @@
 - **`INSERT … ON CONFLICT DO NOTHING` instead of SELECT-then-INSERT** — check and write are one action inside Postgres, and a same-key insert in flight makes others wait. SELECT-then-INSERT is two trips: two retries arriving together both see "none" → two runs → two refunds. A transaction around them doesn't help (not a lock).
 - **Key chosen by the caller instead of matching on `input`** — only the shop knows retry vs new intent; two real refunds on one order have identical input, so matching on input would swallow the 2nd one.
 - **Retry returns the existing run id instead of an error** — the shop just needs its tracking number; an error would make it think the start failed and retry or escalate forever.
+- **Outbox for email instead of sending inside the step** — the provider has no keys, so a repeat can't be made harmless at the receiver; recording the intent in our own transaction makes the run's repeats harmless, and moves the remaining duplicate risk to one place (the sender).
+- **`Enqueue` as its own kind of step instead of an option on Step** — it needs its own transaction around two writes; Step's live branch is a single pool write. Both share the replay code (`replay`).
 - **Random process kills instead of hand-picked crash points** — hand-picked points only test the spots we thought of; random kills land in places we didn't (mid-transaction, mid-finish). Cost: slower (~6–8 s) and results vary run to run.
 - **Check invariants at the end instead of expected events per kill** — we can't know where a kill landed; we can always check "nothing is broken".
 - **Model the reply's travel time in the fake tools** — without it the dangerous window is a few ms and random kills almost never hit it: a green test that proves nothing.
@@ -169,6 +177,7 @@
 - `internal/engine/step.go → Step (key)` — `key := run<id>-step<i+1>`, built only in the live branch, handed to work. Replayed steps never build one (their work doesn't run).
 - `internal/fakestripe/fakestripe.go → Refund` — insert with the key; no row back → compare order + amount: same → return the first refund id, different → `ErrKeyReused`.
 - `internal/agents/refund.go → Refund (refund step)` — sends Step's key to `stripe.Refund`, returns Stripe's id; `CrashInside` fails right after Stripe answered, before Step can save.
+- `internal/engine/outbox.go → Enqueue` — replay if saved; else Begin → EnqueueOutbox(tx) → AppendEvent(tx) → Commit; ErrConflict → deferred Rollback drops the outbox row too.
 - `internal/chaos/chaos_test.go → TestChaosKillWorker` — kill loop (start → random sleep → Kill → Wait), then invariants per run; emails only logged.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
@@ -177,7 +186,7 @@ Spaced repetition: each spot has a level and a due date. Correct when due → le
 Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L5 monthly (mastered, still asked). Never removed.
 
 **L0 (ask at the next quiz)**
-- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. A temporary error: Step saves nothing and returns it → **Execute** sees it and does nothing (FinishRun is NOT called at all) → next RunWorker pass (~1s) → Resume → Step redoes it. Finding run 42 = **RunWorker** (via ListRunning). Skipping the refund = **Step**, NOT the agent code (the agent code only lists the steps). Step keys: **Step BUILDS** the key, the **work function** (agent developer's code) SENDS it to Stripe — same split: Step decides, work acts. `⚠️12-07 ⚠️12-07 ⚠️12-08 ⚠️12-08 ⚠️12-08 ❌12-08`
+- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. A temporary error: Step saves nothing and returns it → **Execute** sees it and does nothing (FinishRun is NOT called at all) → next RunWorker pass (~1s) → Resume → Step redoes it. Finding run 42 = **RunWorker** (via ListRunning). Skipping the refund = **Step**, NOT the agent code (the agent code only lists the steps). Step keys: **Step BUILDS** the key, the **work function** (agent developer's code) SENDS it to Stripe — same split: Step decides, work acts. Outbox: `store.EnqueueOutbox` WRITES the row; `engine.Enqueue` OWNS the transaction (begins AND commits: "whoever opens it commits it"); Step isn't involved — Enqueue is a sibling kind of step. `⚠️12-07 ⚠️12-07 ⚠️12-08 ⚠️12-08 ⚠️12-08 ❌12-08 ⚠️12-09`
 
 
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, never a refund Stripe already made; that's why the gap between "Stripe refunded" and "our event saved" exists at all, and why only an idempotency key (not a transaction) makes the repeat safe. (Rephrased 12-08: ask about this core idea, not about the fake's internals.) Scenario: BEGIN → call Stripe (money leaves) → crash before COMMIT → our rollback erases OUR event only → replay calls Stripe again → without a key, a 2nd refund. One transaction can't replace the key; it also holds a DB connection open during a slow network call. `⚠️12-08 ⚠️12-09`
@@ -221,4 +230,5 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 - **"Why must a test fake behave like the real service?"** — A fake that's safer than reality (e.g. inside your DB transaction, so a crash undoes its side effect) makes tests pass for a reason that doesn't exist in production.
 - **"Can you get exactly-once calls to an external API?"** — Not the calls: a crash between the call and recording it forces a retry, so calls are at-least-once. What you can get is an exactly-once effect: send a stable idempotency key so the provider turns the repeat into a no-op and returns the original result.
 - **"How do you test crash safety?"** — Kill the real process at random moments over and over, then check invariants (every run finished, each side effect happened once) rather than expected steps. Make sure kills can land in the dangerous window (after the side effect, before the save), and break the code on purpose once to see the test fail.
+- **"How do you update a database and send a message without losing either?"** — Transactional outbox: write the data and a "message to send" row in one database transaction, and let a separate relay deliver the rows. Delivery is at-least-once, so the message carries the row id and the consumer ignores ids it has already processed.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.

@@ -105,7 +105,7 @@ func TestChaosKillWorker(t *testing.T) {
 	}
 
 	// 4. The invariants: true no matter WHERE the kills landed.
-	moneyMoved := 0
+	moneyMoved, emailsQueued := 0, 0
 	for i, runID := range runIDs {
 		if status, _ := store.RunStatus(ctx, pool, runID); status != "completed" {
 			t.Errorf("run %d: status %q, want completed", runID, status)
@@ -127,11 +127,17 @@ func TestChaosKillWorker(t *testing.T) {
 		if got := strings.Join(steps, ","); got != "decide,refund,email" {
 			t.Errorf("run %d: saved steps %q, want decide,refund,email", runID, got)
 		}
+		// Exactly one "send this email" request per run, whatever was repeated.
+		var queued int
+		pool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE run_id = $1`, runID).Scan(&queued)
+		emailsQueued += queued
+		if queued != 1 {
+			t.Errorf("run %d: %d emails queued in the outbox, want exactly 1", runID, queued)
+		}
 	}
 
-	// 5. Information, not a check (yet): how often the outside world was called.
+	// 5. Information: how often the outside world was called.
 	stripeCalls := strings.Count(output.String(), "🔴 Stripe")
-	emails := strings.Count(output.String(), "🔴 email")
-	t.Logf("%d kills · %d runs · Stripe called %d times, money moved %d times · emails SENT %d times",
-		kills, numRuns, stripeCalls, moneyMoved, emails)
+	t.Logf("%d kills · %d runs · Stripe called %d times, money moved %d times · emails queued %d times",
+		kills, numRuns, stripeCalls, moneyMoved, emailsQueued)
 }

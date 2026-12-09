@@ -192,6 +192,42 @@ to make them impossible.
      was first attempted); if the key may have expired, stop and bring in a human (or another
      way to check if the refund happened), because the same key would now count as new.
 
+### 2.6 Outbox write — `(see commit for 2.6)`
+
+- **Before the code, my questions:**
+  - "A stale worker's outbox row is rolled back because of the select-first-insert-later?" ❌
+    → no SELECT at all: its INSERT of the event hits the unique `(run_id, seq)` key, and the
+    rollback takes the outbox row with it (the row "rides along" in the same transaction).
+  - "So the step's work is now writing down what has to be done, all or nothing?" ✅
+  - "Is this used in real systems?" → yes, the transactional outbox (order + "OrderCreated" in
+    one transaction, a relay publishes to Kafka/RabbitMQ).
+  - **I found the outbox's honest limit myself:** "but the service that sends from the table can
+    crash after sending and before recording it?" → yes: delivery is at-least-once. What the
+    outbox buys: duplicates only from that one place, never from run replays or stale
+    workers, plus a stable id the receiver can use to ignore repeats.
+  - "So Kafka and the rest use the same idempotency idea, and we're a service too?" ✅ every
+    arrow needs one side that remembers ids: we remember the shop's keys, Stripe remembers ours.
+- **Claude built:** an `outbox` table (migration 003); `store.EnqueueOutbox`, which only accepts
+  a transaction; `engine.Enqueue`, a new kind of step: outbox row + StepCompleted in one
+  transaction; the refund agent's email step now queues instead of sending; the chaos test
+  gained a real invariant, **exactly one outbox row per run**, replacing the email count.
+- **New to me:** the transactional outbox pattern; why one transaction works here but not for
+  Stripe; the "ride-along" rollback; idempotent consumers / inbox pattern; decoupling the run
+  from the email provider.
+- **Tested / demoed:** a test with two workers loading the same diary: A enqueues, stale B is
+  refused with ErrConflict (outbox still 1 row), a replay returns the old row id (still 1 row).
+  My predictions: 1 row throughout, B gets ErrConflict because of the composite key, the replay
+  gets the old id ✅ all three. Chaos: 10 runs → exactly 10 emails queued, Stripe called 11 times,
+  money moved 10.
+- **Quiz:**
+  1. Why one transaction works for outbox + save but not for Stripe + save ✅ (Stripe's refund is in
+     another database; the outbox row is ours, only a to-do item for someone else).
+  2. The sender down for a day ✅: runs still complete, customers just get emails late; in the old
+     design the run would stay running and be retried every pass until the provider came back.
+  3. Who does what ⚠️: said Step starts the transaction and Enqueue commits it. Step isn't involved;
+     `engine.Enqueue` begins **and** commits (whoever opens a transaction commits it), and
+     `store.EnqueueOutbox` only writes the row inside it.
+
 ## Cases covered so far
 
 - A shop retry after a lost reply → same run, not a second one (2.1).
@@ -202,11 +238,14 @@ to make them impossible.
 - A stale worker repeating the refund step → it sends the same key, so no second refund (2.2–2.4).
 - Random real process kills at any moment → every run completes, money moves exactly once per
   order (2.5).
+- Run replays, crashes and stale workers can no longer repeat the email: exactly one "send this
+  email" row per run, checked by the chaos test (2.6).
 
 ## Cases still open (as of 2.5)
 
-- **Duplicate emails:** a crash after the email went out but before the save sends it again;
-  the email provider can't recognise a repeat. Found by the chaos test.
+- **Queued emails are not delivered yet** (2.6 only writes them down).
+- **Whoever delivers outbox rows** can crash after sending and before recording it → a repeat;
+  the email provider can't recognise it (spotted by me before 2.6 was built).
 - **Deploying new code mid-run** that inserts a step before an unsaved one shifts positions →
   a new key → a second refund; the name check can't see it (found by me in the 2.2 quiz).
 - **Expired keys:** a run resumed more than ~24 hours after crashing inside the refund sends a
@@ -233,6 +272,8 @@ to make them impossible.
   attempt's timestamp (intent-first) and stop for a human when the key may have expired.
 - **Chaos kill timing.** Thought 10 ms kills only remove randomness; the real problem is that
   nothing gets done between kills.
+- **Stale worker refusal.** Thought it worked by "select first, insert later"; it's the unique
+  `(run_id, seq)` key refusing the INSERT, and the rollback taking the outbox row along.
 - **Our transaction can't undo the outside world.** I first framed it as a timing problem
   ("a delay before the insert"); clicked as a **place** problem: Stripe's refund lives in
   Stripe's database.
@@ -249,6 +290,7 @@ to make them impossible.
 - Guessed that intent-first stays append-only (two rows, not an update).
 - Noticed our worker can't tell a fresh refund from a replayed answer.
 - Predicted all three chaos numbers (Stripe calls, money moved, emails) with the right reasons.
+- Spotted the outbox's own weak point (the deliverer crashing between send and record) before it was built.
 - Pushed back twice in ways that improved the process: on predicting tests I hadn't been
   shown, and on a quiz that was really about a fake's internals.
 
