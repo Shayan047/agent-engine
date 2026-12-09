@@ -192,7 +192,7 @@ to make them impossible.
      was first attempted); if the key may have expired, stop and bring in a human (or another
      way to check if the refund happened), because the same key would now count as new.
 
-### 2.6 Outbox write — `(see commit for 2.6)`
+### 2.6 Outbox write — `0ccc117`
 
 - **Before the code, my questions:**
   - "A stale worker's outbox row is rolled back because of the select-first-insert-later?" ❌
