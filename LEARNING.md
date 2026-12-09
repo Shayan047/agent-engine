@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 2 — Safe tool calls (idempotency keys, outbox)
-- Last chunk: 2.2 step keys (done 2026-12-08)
-- Next: 2.3 fake Stripe that remembers keys (explained 12-08, waiting for go) · 2.4 agent sends key · 2.5 chaos v1 · 2.6 outbox write · 2.7 outbox sender · 2.8 chaos v2. Stage 3 todo: lock around Migrate (parallel test packages raced on 002)
+- Last chunk: 2.3 fake Stripe that remembers keys (done 2026-12-08)
+- Next: 2.4 agent sends key · 2.5 chaos v1 · 2.6 outbox write · 2.7 outbox sender · 2.8 chaos v2. Stage 3 todo: lock around Migrate (parallel test packages raced on 002)
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -101,6 +101,11 @@
 - **Position, not name, in the key** — a loop of 3 `send_email` calls by name would all get `run42-send_email` → the provider treats emails 2 and 3 as repeats of #1 → customers 2 and 3 get nothing. Position gives each call its own key
 - **Known gap: deploy mid-run shifts unsaved positions** — run crashed INSIDE refund (Stripe done, not saved; diary = [decide]); new code inserts fraud_check → fraud_check becomes step 2 (live), refund becomes step 3 → key `run42-step3` → Stripe sees a new request → 2nd refund. The name check only protects SAVED steps. Fixes for later: finish old runs on old code (versioning), or save the intent first
 - **Save the intent first** — Step writes `StepStarted {refund, key run42-step2}` BEFORE calling work, `StepCompleted` after. A crash in between leaves a trace: replay sees "refund was attempted with this key" → redoes it with the SAVED key (Stripe dedupes); new code asking for fraud_check at that position → name mismatch → ErrNonDeterminism, no 2nd refund. NOT at-most-once: the intent is saved, not the result, and an unfinished step is redone, not skipped. Cost: one extra write per step. Temporal does this (ActivityTaskScheduled → Completed)
+- **Fake Stripe** — stands in for "another company's database": own table `fake_stripe_refunds` (created by itself, not in our migrations), same INSERT … ON CONFLICT pattern as StartRun: new key → new refund `re_N`; same key + same order/amount → the FIRST `re_N`, no money moves; same key + different details → `ErrKeyReused`. `RefundCount` = the bank statement (how often money really moved) — `internal/fakestripe → Refund`
+- **The fake must never join our transaction** — if one tx held both the fake refund and our event, a crash would roll BOTH back → the test always shows one refund and passes. Real Stripe's refund went over the network and can't be rolled back → in real life: two refunds. A fake that's safer than reality gives false confidence
+- **Identity gaps** — an INSERT takes the next id BEFORE the conflict check; a skipped insert (ON CONFLICT), a rollback or a crash burns that number forever (re_9, then re_12). Postgres never gives numbers back, or every insert would have to wait for the one before it. Ids are unique and increasing, NOT gap-free → never count with ids, use count(*)
+- **Key expiry** — Stripe remembers keys ~24h. A run resumed 3 days after crashing INSIDE the refund sends an expired key → Stripe treats it as new → 2nd refund. Can't force a retry within 24h (everything may be down). Protection: know WHEN the step was first attempted (intent-first gives a timestamp); if older than the key window, check the real state first ("is there already a refund for this order?") or stop and ask a human (stage 4)
+- **Money in cents** — store 5000, not 50.00: floats can't hold 0.10 exactly and rounding errors pile up
 - **`_` parameter** — receive a value but don't use it (`func(ctx context.Context, _ string)`); Go rejects unused variables, not `_`
 - **`sync.WaitGroup`** — makes the test wait until all goroutines finished, like `await Promise.all` but carries no results (each goroutine writes its own slot `ids[i]`)
 - **Who decides "same request"?** — only the shop: it makes the key once per intended action and resends it on retries. Comparing `input` isn't enough (two real refunds on one order look identical). Engine compares the key text exactly
@@ -126,6 +131,8 @@
 - **`INSERT … ON CONFLICT DO NOTHING` instead of SELECT-then-INSERT** — check and write are one action inside Postgres, and a same-key insert in flight makes others wait. SELECT-then-INSERT is two trips: two retries arriving together both see "none" → two runs → two refunds. A transaction around them doesn't help (not a lock).
 - **Key chosen by the caller instead of matching on `input`** — only the shop knows retry vs new intent; two real refunds on one order have identical input, so matching on input would swallow the 2nd one.
 - **Retry returns the existing run id instead of an error** — the shop just needs its tracking number; an error would make it think the start failed and retry or escalate forever.
+- **Fake Stripe with its own table and its own queries instead of sharing our transaction** — real Stripe can't be rolled back by our Postgres; a fake inside our tx would undo its refund on a crash and hide double refunds the real world would have.
+- **Fake Stripe as a table in Postgres instead of a separate HTTP server** — its memory must survive killing the worker (chaos test 2.5); a table does that with a few lines. Cost: no real network failures (slow/lost replies) — add later if needed.
 - **Step key = run id + position instead of a random UUID** — a UUID is new on every execution, so the retry after a crash looks like a new request → Stripe refunds again. Run id + position are the same on every execution and every worker.
 - **Position in the step key instead of the step name** — the same name repeats in loops (3× send_email); a name key would make the provider drop calls 2 and 3 as duplicates. Cost: a code change that inserts a step shifts unsaved positions (known gap).
 - **Error on a reused key instead of creating a run for the new input** — the engine can't know which is right: the shop may want order 124 (key is the bug) or 124 may be the typo. A new run would move real money on a guess, and the unique key forbids a 2nd run under it anyway. Stop and make the caller look — same principle as ErrNonDeterminism.
@@ -144,6 +151,7 @@
 - `internal/engine/worker.go → RunWorker` — loop: find running runs → registry lookup → Execute → `select` wait-or-stop. No memory between passes.
 - `internal/store/runs.go → StartRun (ON CONFLICT)` — inserts with the key; no row back → fetch the run that owns the key, compare agent + input: same → return its id, different → `ErrKeyReused`. Writes nothing in either case.
 - `internal/engine/step.go → Step (key)` — `key := run<id>-step<i+1>`, built only in the live branch, handed to work. Replayed steps never build one (their work doesn't run).
+- `internal/fakestripe/fakestripe.go → Refund` — insert with the key; no row back → compare order + amount: same → return the first refund id, different → `ErrKeyReused`.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
@@ -153,12 +161,15 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 **L0 (ask at the next quiz)**
 - **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. A temporary error: Step saves nothing and returns it → **Execute** sees it and does nothing (FinishRun is NOT called at all) → next RunWorker pass (~1s) → Resume → Step redoes it. Finding run 42 = **RunWorker** (via ListRunning). Skipping the refund = **Step**, NOT the agent code (the agent code only lists the steps). Step keys: **Step BUILDS** the key, the **work function** (agent developer's code) SENDS it to Stripe — same split: Step decides, work acts. `⚠️12-07 ⚠️12-07 ⚠️12-08 ⚠️12-08 ⚠️12-08 ❌12-08`
 
-- **Same key, different request** — returning the old run hides the shop's bug (order 124 silently never refunded). Fix is in the ENGINE too, not only "the shop should send unique keys": store what the key was used for and refuse a mismatch with a clear error. WHY an error and not a new run: the engine can't know which input is the real intent → never act on a guess. Concurrent same key + different input: winner commits → loser's compare fails → ErrKeyReused. `⚠️12-08 ⚠️12-08`
+
+- **Fake must not join our transaction** — one tx for fake refund + our event → a crash rolls back both → the test always shows 1 refund, but real Stripe can't be rolled back → real life has 2. The fake must be no safer than reality. Didn't understand the question (unanswered). `⚠️12-08`
+- **Key expiry** — expired key → Stripe sees a "new" refund → 2nd refund. "Retry within 24h" can't be guaranteed (workers down all weekend). Fix: know when the step was first attempted; if past the window, check the real state before acting, or stop and ask a human. `⚠️12-08`
 
 **L2 (due 2026-12-11)**
 - **Position vs name matching** — a name lookup asks "is there a `send_email` row?" → YES for every call (it never says which one), so all 3 calls skip. A position counter moves one row per call, so call 3 finds no row and sends. `❌12-07 ⚠️12-07 ✅12-07 ✅12-08`
 
 **L1 (due 2026-12-09)**
+- **Same key, different request** — returning the old run hides the shop's bug (order 124 silently never refunded). Fix is in the ENGINE too, not only "the shop should send unique keys": store what the key was used for and refuse a mismatch with a clear error. WHY an error and not a new run: the engine can't know which input is the real intent → never act on a guess. Concurrent same key + different input: winner commits → loser's compare fails → ErrKeyReused. `⚠️12-08 ⚠️12-08 ✅12-08`
 - **`down` vs `down -v`** — `-v` deletes the volume = all data (`up` only starts Postgres; the engine's Migrate then recreates EMPTY tables). To keep data: `down` or `stop`; to test an engine restart, don't touch Docker at all. `⚠️12-06 ⚠️12-07 ✅12-08`
 
 **L1 (due 2026-12-08)**
@@ -184,4 +195,6 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 - **"At-least-once or at-most-once?"** — We save after the work, so a crash in between repeats it: at-least-once. Saving first would risk never doing it: at-most-once. We pick at-least-once and make repeats harmless with idempotency keys, which gives effectively-exactly-once.
 - **"How do you make 'create' idempotent?"** — The client sends a key per intended action and reuses it on retries; a UNIQUE column plus `INSERT … ON CONFLICT DO NOTHING` lets the database decide atomically, so a retry gets the existing resource back. Never check-then-insert: two concurrent retries both pass the check.
 - **"How do you pick idempotency keys inside a durable workflow?"** — Derive them from things every re-execution agrees on, like run id + step position, never from time or random ids; then a step redone after a crash sends the same key and the provider deduplicates it.
+- **"Are Postgres sequences gap-free?"** — No: an insert takes its number before it knows it will succeed, and rolled-back or skipped inserts never give it back, because returning numbers would force every insert to wait for the previous one. Ids are unique and increasing; count with count(*).
+- **"Why must a test fake behave like the real service?"** — A fake that's safer than reality (e.g. inside your DB transaction, so a crash undoes its side effect) makes tests pass for a reason that doesn't exist in production.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.
