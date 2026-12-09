@@ -21,6 +21,103 @@ instead of doing them again.
 | 1.7 | Execute + FinishRun: completed / failed / left running | 7a906b8 |
 | 1.8 | Polling worker + registry; `cmd/engine` becomes the worker | 2342650 |
 
+## Chunk by chunk (added 2026-12-09)
+
+Rebuilt from this record and `LEARNING.md`: the stage 1 conversations themselves are gone, so
+the exact moment each question came up inside a chunk wasn't recorded. Where a topic can't be
+tied to one chunk, it says so.
+
+### 1.1 Connect to Postgres (+ setup)
+- **Claude built:** a pgx connection pool and a ping at startup; docker compose with a healthcheck.
+- **What came up:** I thought a pool opens several connections up front, and wasn't sure where
+  a ping goes. Container vs volume and `down` vs `down -v` came up during setup.
+- **New to me:** a pool starts empty and keeps connections once opened (and has a maximum size,
+  8 here); ping = fail in second 1 instead of on the first real query; a volume keeps the data
+  when the container is thrown away; `-v` deletes it.
+- **Tested:** connect + ping against the real Postgres.
+
+### 1.2 Tables + migrations
+- **Claude built:** `runs` and the append-only `events` table (unique `(run_id, seq)`), and a
+  migration runner that applies each SQL file and records it in the same transaction.
+- **What came up:** what happens when two engines migrate at once (I predicted correctly: one
+  set of tables); how Postgres knows we crashed (the connection closes → it rolls back).
+- **New to me:** append-only history instead of a progress column; migrations recorded inside
+  the database they describe; `//go:embed`.
+
+### 1.3 AppendEvent + LoadHistory
+- **Claude built:** save event #seq; a clash on `(run_id, seq)` becomes `ErrConflict`.
+- **What I asked:** whether an event is a request or work in progress (→ a diary entry of
+  something already finished); whether a worker is a thread (→ a process running agent code).
+- **New to me:** optimistic concurrency; goroutines; flaky tests; the caller passes the event
+  number so a clash is detected; the real cost of a lost race is the step already done (an LLM
+  call or a refund), not a database connection.
+- **Tested:** 10 goroutines write the same event number → exactly 1 wins; run 20 times (200
+  racers), never flaky.
+
+### 1.4 StartRun
+- **Claude built:** the run row + event #1 `RunStarted` in one transaction; `AppendEvent` takes
+  either the pool or a transaction (`DBTX`).
+- **What came up:** I was confused why AppendEvent accepts both; it clicked as two callers with
+  different needs, and I put it as `f(a, b)` where the caller decides `b`. Crash vs bug in a
+  transaction (→ `defer tx.Rollback()`). A lost reply to the shop creates a duplicate run →
+  became stage 2's first chunk.
+- **New to me:** a single INSERT is already all-or-nothing; a leaked transaction freezes the
+  engine without crashing it; Rollback after Commit does nothing.
+
+### 1.5 Step + replay, demo CLI
+- **Claude built:** `Step` returns the saved result if the step is in the diary, otherwise does
+  the work and saves it; `Resume` loads the diary; a demo CLI, one process per command.
+- **What came up:** where the recipe lives (in the code, not the DB); how "done" is known
+  (existence of an event); position vs name (wrong at first, clicked with a table of three
+  `send_email` rows); what happens to a failed step (I thought the error is saved; nothing is).
+- **New to me:** replay by position; process vs thread vs goroutine; PIDs; "not saved = didn't
+  happen"; a timeout is worse than an error because we don't know if it happened.
+- **Demoed:** watched `runs`/`events` fill up in DBeaver, command by command, with
+  `--crash-after` and a fresh process (new PID) resuming.
+
+### 1.6 Name check
+- **Claude built:** a replayed step's saved name must match the requested name, else
+  `ErrNonDeterminism` before any work runs.
+- **What came up:** deploying changed code mid-run; reading the clock or looping over a Go map
+  breaks replay without any code change.
+- **New to me:** non-determinism; stop instead of guessing; read changing values inside a Step.
+- **Tested:** with the name check switched off, `fraud_check` silently received the refund's
+  result: proof the test checks the right thing.
+
+### 1.7 Execute + FinishRun
+- **Claude built:** Execute runs the agent and decides completed / failed / leave running;
+  FinishRun writes the final event + status in one transaction with `WHERE status='running'`.
+- **What I asked:** "If I UPDATE twice it just updates twice, so how is RowsAffected 0?" → led
+  to compare-and-set. I mixed up what FinishRun's transaction contains.
+- **New to me:** conditional update (compare-and-set); temporary vs permanent failures.
+
+### 1.8 Worker loop
+- **Claude built:** a polling worker with a registry (`"refund"` → the refund agent);
+  `cmd/engine` became the worker.
+- **What came up:** polling vs notifications (I added that storing notifications in a table is
+  just polling that table); one worker runs everything in sequence; I arrived at leases and
+  heartbeats before they were taught. At-least-once vs at-most-once and Go map order came up
+  around here and in the stage review.
+- **New to me:** `select` on channels; a worker that keeps nothing in memory can be replaced by
+  any other.
+- **Demoed:** Ctrl+C on the worker mid-run (a real crash); restarting it, it found the
+  half-done run and finished only the missing steps.
+
+## Cases covered at the end of stage 1
+- A crash between steps → replay skips saved steps and continues.
+- Two writers saving the same step → exactly one wins (`ErrConflict` for the rest).
+- A crash in the middle of a transaction → Postgres discards it (no half-written run).
+- Agent code changed under a running run → detected and stopped (`ErrNonDeterminism`).
+- Temporary failures retried, permanent ones marked failed.
+- A restarted worker finds unfinished runs by itself.
+
+## Cases still open at the end of stage 1
+- A crash after a side effect but before its save → the side effect happens again (double refund).
+- A lost reply to the shop → its retry starts a second run.
+- Two workers would execute the same run.
+- Non-determinism the name check can't see (Go map order with same-named steps).
+- A timeout leaves us not knowing whether the step happened.
+
 ## Results
 
 - 12 tests against a real Postgres (no mocks), including:
