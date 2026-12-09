@@ -157,7 +157,7 @@ to make them impossible.
      both. Correction: the problem isn't a delay, it's a **different database**; our rollback
      only reaches our rows.
 
-### 2.5 Chaos test v1 — `(see commit for 2.5)`
+### 2.5 Chaos test v1 — `a5c8d1b`
 
 - **Claude built:** a test that builds the real worker program, creates 10 refund runs, then
   starts the worker and **kills the process** after a random 150–600 ms, again and again,
