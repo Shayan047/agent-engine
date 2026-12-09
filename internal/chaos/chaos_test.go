@@ -1,0 +1,137 @@
+// Package chaos kills the REAL worker process at random moments and checks
+// that nothing breaks. We don't choose where the crash lands: the dice do.
+package chaos
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Shayan047/agent-engine/internal/db"
+	"github.com/Shayan047/agent-engine/internal/fakestripe"
+	"github.com/Shayan047/agent-engine/internal/store"
+)
+
+const (
+	numRuns  = 10
+	maxKills = 40 // then one calm worker finishes whatever is left
+)
+
+func TestChaosKillWorker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	pool, err := db.Connect(ctx, db.DefaultURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	stripe, err := fakestripe.New(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Build the real worker program, the same one you run by hand.
+	bin := filepath.Join(t.TempDir(), "worker")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	if out, err := exec.Command("go", "build", "-o", bin,
+		"github.com/Shayan047/agent-engine/cmd/engine").CombinedOutput(); err != nil {
+		t.Fatalf("build worker: %v\n%s", err, out)
+	}
+
+	// 2. Ten refund runs under an agent name of our own, so the worker
+	// ignores every other run in the database (and other tests ignore ours).
+	agent := fmt.Sprintf("refund-chaos-%d", time.Now().UnixNano())
+	base := time.Now().UnixNano()
+	orders := make([]int64, numRuns)
+	runIDs := make([]int64, numRuns)
+	for i := range orders {
+		orders[i] = base + int64(i)
+		runIDs[i], err = store.StartRun(ctx, pool, fmt.Sprintf("%s-order-%d", agent, i),
+			agent, map[string]int64{"order_id": orders[i]})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Start the worker, kill it at a random moment, repeat.
+	var output bytes.Buffer // everything every worker printed
+	startWorker := func() *exec.Cmd {
+		cmd := exec.Command(bin)
+		cmd.Env = append(os.Environ(),
+			"STEP_DELAY=60ms", "POLL_EVERY=50ms", "AGENT_NAME="+agent)
+		cmd.Stdout, cmd.Stderr = &output, &output
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd
+	}
+	completed := func() int {
+		var n int
+		pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE agent = $1 AND status = 'completed'`,
+			agent).Scan(&n)
+		return n
+	}
+
+	kills := 0
+	for kills < maxKills && completed() < numRuns {
+		cmd := startWorker()
+		time.Sleep(time.Duration(150+rand.IntN(450)) * time.Millisecond)
+		cmd.Process.Kill() // instant: no cleanup, open transactions abandoned
+		cmd.Wait()
+		kills++
+	}
+	// One calm worker finishes the rest (if the kills didn't leave anything).
+	if completed() < numRuns {
+		cmd := startWorker()
+		for completed() < numRuns && ctx.Err() == nil {
+			time.Sleep(100 * time.Millisecond)
+		}
+		cmd.Process.Kill()
+		cmd.Wait()
+	}
+
+	// 4. The invariants: true no matter WHERE the kills landed.
+	moneyMoved := 0
+	for i, runID := range runIDs {
+		if status, _ := store.RunStatus(ctx, pool, runID); status != "completed" {
+			t.Errorf("run %d: status %q, want completed", runID, status)
+		}
+		n, _ := stripe.RefundCount(ctx, orders[i])
+		moneyMoved += n
+		if n != 1 {
+			t.Errorf("run %d: money moved %d times, want exactly 1", runID, n)
+		}
+		history, _ := store.LoadHistory(ctx, pool, runID)
+		var steps []string
+		for _, ev := range history {
+			if ev.Type == "StepCompleted" {
+				var p struct{ Name string }
+				json.Unmarshal(ev.Payload, &p)
+				steps = append(steps, p.Name)
+			}
+		}
+		if got := strings.Join(steps, ","); got != "decide,refund,email" {
+			t.Errorf("run %d: saved steps %q, want decide,refund,email", runID, got)
+		}
+	}
+
+	// 5. Information, not a check (yet): how often the outside world was called.
+	stripeCalls := strings.Count(output.String(), "🔴 Stripe")
+	emails := strings.Count(output.String(), "🔴 email")
+	t.Logf("%d kills · %d runs · Stripe called %d times, money moved %d times · emails SENT %d times",
+		kills, numRuns, stripeCalls, moneyMoved, emails)
+}

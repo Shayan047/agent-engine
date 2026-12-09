@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 2 — Safe tool calls (idempotency keys, outbox)
-- Last chunk: 2.4 refund agent sends the key to fake Stripe (done 2026-12-09)
-- Next: 2.5 chaos test v1 · 2.6 outbox write · 2.7 outbox sender · 2.8 chaos v2. Stage 3 todo: lock around Migrate (parallel test packages raced on 002)
+- Last chunk: 2.5 chaos test v1 (done 2026-12-09)
+- Next: 2.6 outbox write · 2.7 outbox sender · 2.8 chaos v2. Stage 3 todo: lock around Migrate (parallel test packages raced on 002)
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -110,6 +110,12 @@
 - **Called twice ≠ refunded twice** — after a crash inside the step, Stripe IS called again (the diary has no record), but the key makes Stripe return the saved refund: money moves once. Our worker can't even tell a fresh refund from a replayed answer (real Stripe adds an `Idempotent-Replayed` header). The key doesn't stop repeats, it makes them harmless: at-least-once calls + idempotent receiver = effectively once
 - **Tools without keys (email)** — crash inside the email step → replay sends it again, and the provider can't tell a repeat from a new email. The key trick needs the RECEIVER to remember keys; if it can't, the repeat can't be made harmless → outbox (2.6/2.7)
 - **Simulated crash inside a step** — the demo/test fail the step right after the outside call (`ErrSimulatedCrash`); for the diary that equals a crash (nothing saved). Real process kills: 2.5
+- **Chaos test** — build the REAL worker program, start it, kill the process at a random moment (150–600 ms), restart, repeat until every run is done; then check invariants. We don't pick the crash point, the dice do — so it finds spots we didn't think of — `internal/chaos → TestChaosKillWorker`
+- **Invariant** — a rule that must hold at the end no matter WHEN the crashes happened: every run completed, money moved exactly once per order, each diary is decide → refund → email. A chaos test checks invariants, never "what happened at step X"
+- **A green test can prove nothing** — v1 passed with 8 kills but Stripe called exactly 5× for 5 runs: no kill ever landed in the dangerous window (outside world acted, step not saved), which lasted a few ms. Fix: model the reply's travel time (`replyTime`). Also: see the test FAIL once (random key → runs refunded twice) before trusting it
+- **Kill timing must let work happen** — kills every 10 ms land while the worker is still starting (launch + connect + migrate > 10 ms) → zero steps, the calm worker finishes everything → green, tested nothing. Kills must land WHILE work is happening
+- **Duplicate emails found by chaos** — typical run: Stripe called 11–14×, money moved 10×, emails 10–11× for 10 runs. The key protects Stripe; email has no key, so a kill after sending repeats it. Logged, not yet asserted
+- **`os/exec`** — start another program (`cmd.Start`), kill it (`cmd.Process.Kill`, instant, no cleanup), wait for it (`cmd.Wait`). Worker settings via env vars: STEP_DELAY, POLL_EVERY, AGENT_NAME (own name = ignores every other run)
 - **Money in cents** — store 5000, not 50.00: floats can't hold 0.10 exactly and rounding errors pile up
 - **`_` parameter** — receive a value but don't use it (`func(ctx context.Context, _ string)`); Go rejects unused variables, not `_`
 - **`sync.WaitGroup`** — makes the test wait until all goroutines finished, like `await Promise.all` but carries no results (each goroutine writes its own slot `ids[i]`)
@@ -136,6 +142,9 @@
 - **`INSERT … ON CONFLICT DO NOTHING` instead of SELECT-then-INSERT** — check and write are one action inside Postgres, and a same-key insert in flight makes others wait. SELECT-then-INSERT is two trips: two retries arriving together both see "none" → two runs → two refunds. A transaction around them doesn't help (not a lock).
 - **Key chosen by the caller instead of matching on `input`** — only the shop knows retry vs new intent; two real refunds on one order have identical input, so matching on input would swallow the 2nd one.
 - **Retry returns the existing run id instead of an error** — the shop just needs its tracking number; an error would make it think the start failed and retry or escalate forever.
+- **Random process kills instead of hand-picked crash points** — hand-picked points only test the spots we thought of; random kills land in places we didn't (mid-transaction, mid-finish). Cost: slower (~6–8 s) and results vary run to run.
+- **Check invariants at the end instead of expected events per kill** — we can't know where a kill landed; we can always check "nothing is broken".
+- **Model the reply's travel time in the fake tools** — without it the dangerous window is a few ms and random kills almost never hit it: a green test that proves nothing.
 - **Demo key derived from the order (`refund-order-<id>`) instead of a free-form key** — a retry of the same order then sends the same key AND the same input; a hand-typed key with a different input would trip ErrKeyReused.
 - **Simulate the inside-the-step crash by failing the step instead of os.Exit in the test** — the test process can't kill itself and keep checking; failing right after Stripe leaves the diary exactly as a crash would. Real kills come in the chaos test (2.5).
 - **Fake Stripe with its own table and its own queries instead of sharing our transaction** — real Stripe can't be rolled back by our Postgres; a fake inside our tx would undo its refund on a crash and hide double refunds the real world would have.
@@ -160,6 +169,7 @@
 - `internal/engine/step.go → Step (key)` — `key := run<id>-step<i+1>`, built only in the live branch, handed to work. Replayed steps never build one (their work doesn't run).
 - `internal/fakestripe/fakestripe.go → Refund` — insert with the key; no row back → compare order + amount: same → return the first refund id, different → `ErrKeyReused`.
 - `internal/agents/refund.go → Refund (refund step)` — sends Step's key to `stripe.Refund`, returns Stripe's id; `CrashInside` fails right after Stripe answered, before Step can save.
+- `internal/chaos/chaos_test.go → TestChaosKillWorker` — kill loop (start → random sleep → Kill → Wait), then invariants per run; emails only logged.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
 ## Weak spots
@@ -171,7 +181,11 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 
 
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, never a refund Stripe already made; that's why the gap between "Stripe refunded" and "our event saved" exists at all, and why only an idempotency key (not a transaction) makes the repeat safe. (Rephrased 12-08: ask about this core idea, not about the fake's internals.) Scenario: BEGIN → call Stripe (money leaves) → crash before COMMIT → our rollback erases OUR event only → replay calls Stripe again → without a key, a 2nd refund. One transaction can't replace the key; it also holds a DB connection open during a slow network call. `⚠️12-08 ⚠️12-09`
-- **Key expiry** — expired key → Stripe sees a "new" refund → 2nd refund. "Retry within 24h" can't be guaranteed (workers down all weekend). Fix: know when the step was first attempted; if past the window, check the real state before acting, or stop and ask a human. `⚠️12-08`
+
+- **Chaos kill timing** — kills must land WHILE work happens; every 10 ms they land during startup → nothing done → green test, nothing tested (not just "fixed instead of random"). `⚠️12-09`
+
+**L1 (due 2026-12-10)**
+- **Key expiry** — expired key → Stripe sees a "new" refund → 2nd refund. "Retry within 24h" can't be guaranteed (workers down all weekend). Fix: know when the step was first attempted; if past the window, check the real state before acting, or stop and ask a human. `⚠️12-08 ✅12-09`
 
 **L2 (due 2026-12-11)**
 - **Position vs name matching** — a name lookup asks "is there a `send_email` row?" → YES for every call (it never says which one), so all 3 calls skip. A position counter moves one row per call, so call 3 finds no row and sends. `❌12-07 ⚠️12-07 ✅12-07 ✅12-08`
@@ -206,4 +220,5 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 - **"Are Postgres sequences gap-free?"** — No: an insert takes its number before it knows it will succeed, and rolled-back or skipped inserts never give it back, because returning numbers would force every insert to wait for the previous one. Ids are unique and increasing; count with count(*).
 - **"Why must a test fake behave like the real service?"** — A fake that's safer than reality (e.g. inside your DB transaction, so a crash undoes its side effect) makes tests pass for a reason that doesn't exist in production.
 - **"Can you get exactly-once calls to an external API?"** — Not the calls: a crash between the call and recording it forces a retry, so calls are at-least-once. What you can get is an exactly-once effect: send a stable idempotency key so the provider turns the repeat into a no-op and returns the original result.
+- **"How do you test crash safety?"** — Kill the real process at random moments over and over, then check invariants (every run finished, each side effect happened once) rather than expected steps. Make sure kills can land in the dangerous window (after the side effect, before the save), and break the code on purpose once to see the test fail.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.

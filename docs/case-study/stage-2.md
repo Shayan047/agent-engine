@@ -157,7 +157,7 @@ to make them impossible.
      both. Correction: the problem isn't a delay, it's a **different database**; our rollback
      only reaches our rows.
 
-### 2.5 Chaos test v1 — code done 2026-12-09 (quiz pending)
+### 2.5 Chaos test v1 — `(see commit for 2.5)`
 
 - **Claude built:** a test that builds the real worker program, creates 10 refund runs, then
   starts the worker and **kills the process** after a random 150–600 ms, again and again,
@@ -177,6 +177,20 @@ to make them impossible.
 - **A case the test found that we had not covered:** emails were sent **11 times for 10 runs**.
   A kill after an email went out but before the step was saved made the email go out again;
   the email provider has no keys. The test reports this number but doesn't fail on it yet.
+- **My prediction** ✅: Stripe called more than 10 (a crash can land before StepCompleted is
+  saved), money moved exactly 10 (the key), emails more than 10 (no key). Refinement: "more
+  than" is usual, not guaranteed. My own run showed it: 17 kills · Stripe 11 · money 10 ·
+  emails **10** (no kill happened to land after an email that time).
+- **Quiz:**
+  1. Why the first version proved nothing ✅ (kills missed the sensitive part). Sharpened: the
+     kills landed mostly in the wait *before* outside calls; a chaos test must be able to hit
+     the dangerous window, check invariants, and be seen failing once.
+  2. Kill every 10 ms ⚠️: I said it becomes fixed instead of random. Missed the bigger effect:
+     the worker never gets past startup, nothing is done, the calm worker finishes everything,
+     and the test is green while testing nothing.
+  3. Key expired over a weekend ✅: before redoing the step, look at the recorded intent (when it
+     was first attempted); if the key may have expired, stop and bring in a human (or another
+     way to check if the refund happened), because the same key would now count as new.
 
 ## Cases covered so far
 
@@ -215,7 +229,10 @@ to make them impossible.
   words meaning opposite things for a SELECT and for our INSERT.
 - **Why refuse instead of guess (reused key).** I first only blamed the shop. Clicked when
   linked to the stage 1 rule "stop instead of guessing" (ErrNonDeterminism).
-- **Key expiry.** My fix assumed a retry can always happen in time.
+- **Key expiry.** My fix assumed a retry can always happen in time. Clicked in 2.5: use the
+  attempt's timestamp (intent-first) and stop for a human when the key may have expired.
+- **Chaos kill timing.** Thought 10 ms kills only remove randomness; the real problem is that
+  nothing gets done between kills.
 - **Our transaction can't undo the outside world.** I first framed it as a timing problem
   ("a delay before the insert"); clicked as a **place** problem: Stripe's refund lives in
   Stripe's database.
@@ -231,6 +248,7 @@ to make them impossible.
 - Linked 2.1 and 2.2 as the same idea with the roles swapped.
 - Guessed that intent-first stays append-only (two rows, not an update).
 - Noticed our worker can't tell a fresh refund from a replayed answer.
+- Predicted all three chaos numbers (Stripe calls, money moved, emails) with the right reasons.
 - Pushed back twice in ways that improved the process: on predicting tests I hadn't been
   shown, and on a quiz that was really about a fake's internals.
 

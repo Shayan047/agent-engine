@@ -77,6 +77,7 @@ func Refund(o RefundOptions) engine.AgentFunc {
 				fmt.Println("💥 simulated crash INSIDE refund: Stripe refunded, nothing saved yet")
 				return "", ErrSimulatedCrash
 			}
+			o.replyTime() // the money moved; the reply is still on its way back
 			return id, nil
 		})
 		if err != nil {
@@ -88,6 +89,7 @@ func Refund(o RefundOptions) engine.AgentFunc {
 		if _, err := engine.Step(ctx, r, "email", func(ctx context.Context, _ string) (bool, error) {
 			o.wait("sending the email")
 			fmt.Println("   🔴 email (fake) → sent")
+			o.replyTime() // the email is out; the provider's "ok" is still on its way back
 			return true, nil
 		}); err != nil {
 			return err
@@ -103,6 +105,13 @@ func (o RefundOptions) wait(what string) {
 		fmt.Printf("   ⏳ %s... (%s)\n", what, o.StepDelay)
 		time.Sleep(o.StepDelay)
 	}
+}
+
+// replyTime models a real network call's way BACK: the outside world already
+// acted, but we don't know yet. A crash here is the dangerous one (done, not
+// saved), so the chaos test needs this window to be wider than a few ms.
+func (o RefundOptions) replyTime() {
+	time.Sleep(o.StepDelay / 2)
 }
 
 // crashIf kills the process on the spot, like a real crash: no cleanup runs.

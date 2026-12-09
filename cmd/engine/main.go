@@ -35,13 +35,32 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// Settings the chaos test changes (the defaults suit a human watching):
+	// short steps so kills land everywhere, fast polling, and an agent name
+	// of its own so this worker ignores every other run in the database.
+	stepDelay := envDuration("STEP_DELAY", 2*time.Second)
+	pollEvery := envDuration("POLL_EVERY", time.Second)
+	agentName := os.Getenv("AGENT_NAME")
+	if agentName == "" {
+		agentName = "refund"
+	}
+
 	// The recipes this worker knows. Steps take 2s so you can kill it mid-run.
 	registry := engine.Registry{
-		"refund": agents.Refund(agents.RefundOptions{Stripe: stripe, StepDelay: 2 * time.Second}),
+		agentName: agents.Refund(agents.RefundOptions{Stripe: stripe, StepDelay: stepDelay}),
 	}
 
 	// No Ctrl+C handling on purpose: Ctrl+C kills the process instantly,
 	// exactly like a crash. Restart it and watch it resume.
-	log.Printf("worker started (pid %d): polling every 1s. Ctrl+C = crash", os.Getpid())
-	engine.RunWorker(ctx, pool, registry, time.Second, log.Printf)
+	log.Printf("worker started (pid %d): polling every %s. Ctrl+C = crash", os.Getpid(), pollEvery)
+	engine.RunWorker(ctx, pool, registry, pollEvery, log.Printf)
+}
+
+// envDuration reads a duration like "30ms" from the environment, or returns def.
+func envDuration(name string, def time.Duration) time.Duration {
+	d, err := time.ParseDuration(os.Getenv(name))
+	if err != nil {
+		return def
+	}
+	return d
 }
