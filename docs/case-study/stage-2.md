@@ -255,6 +255,42 @@ to make them impossible.
   3. Removing the pause after delivery ✅: kills would almost never land between delivery and
      marking, duplicates would drop to ~0, and the test would stop testing the sensitive part.
 
+### 2.8 Chaos test v2 — `(see commit for 2.8)`
+
+- **Before the code, my questions:**
+  - "Does this test check that emails are sent or not?" → before 2.8, no: it stopped when the runs
+    finished and only checked the queued row; the 10/10/12 numbers in 2.7 came from a query run by
+    hand afterwards.
+  - "Isn't the test useless, since real emails depend on the provider? If it's down for hours,
+    the test fails." → the test uses the fake mailbox in our own Postgres and checks **our**
+    promise, not the provider's uptime; a test that depends on a real external service is flaky.
+    Provider outages are tested by making the fake fail on purpose (fault injection) and are
+    watched in production.
+- **Claude built:** the chaos test now runs until runs are completed **and** every email is marked
+  sent, and checks two new invariants: **no email lost** (the outbox id saved in each run's diary
+  arrived at least once) and **no ghost emails** (every delivered email belongs to a saved step).
+  Duplicates are logged.
+- **Proof the test can fail:** Claude planted the bug from my 2.7 quiz, *mark first, then deliver*.
+  The first attempt wouldn't have caught it: the gap between marking and delivering was only
+  milliseconds (my own 2.7 quiz answer, again). After modelling the request's travel time *to* the
+  provider too, the test failed **3 runs out of 3**, with 1–2 emails per run "marked sent but never
+  arrived". Restored afterwards.
+- **Results (typical):** 10 queued → 10–11 delivered, 0 lost, 0 ghosts; money moved exactly 10.
+- **I asked for scenarios** for "why the diary's id instead of 'any email for this order'" and "what
+  a ghost email is", then for a shorter one. Then: "but a ghost can never happen, because both rows
+  are in one transaction?" ✅ → so why test it: tests protect promises against future changes,
+  and a test seen failing is evidence, reasoning is only belief.
+- **Prediction** ✅: a message id can't appear 0 times (that fails the test); 1 or more is allowed.
+- **New to me:** lost vs ghost; why per-order checks hide losses; fault injection; that tests
+  should also guard guarantees we believe are solid.
+- **Quiz:**
+  1. Why the saved id ✅ (a customer can have several refunds; duplicates of one email would count a
+     missing one as sent).
+  2. Enqueue split into two separate saves ✅: a crash after the outbox row → the replay queues another
+     → the "no ghost" check fails; the customer gets two different emails.
+  3. One broken email at the front of the queue ✅: the pass stops on it every time, so everything
+     behind it is never sent (a "poison" message, i.e. head-of-line blocking).
+
 ## Cases covered so far
 
 - A shop retry after a lost reply → same run, not a second one (2.1).
@@ -269,6 +305,8 @@ to make them impossible.
   email" row per run, checked by the chaos test (2.6).
 - Queued emails are delivered, and a crash can't lose one: at worst it's delivered twice, with
   the same message id (2.7).
+- Under random real kills across the whole pipeline: every email arrives at least once and no
+  email is ever delivered that the diary didn't ask for, checked by the chaos test (2.8).
 
 ## Cases still open (as of 2.5)
 
@@ -326,6 +364,8 @@ to make them impossible.
 - Noticed our worker can't tell a fresh refund from a replayed answer.
 - Predicted all three chaos numbers (Stripe calls, money moved, emails) with the right reasons.
 - Explained exactly why the chaos test needs the pause after delivery (2.7 Q3).
+- Questioned whether a test that depends on a real provider would be useful (it wouldn't: flaky).
+- 2.8 quiz: 3 out of 3.
 - Spotted the outbox's own weak point (the deliverer crashing between send and record) before it was built.
 - Pushed back twice in ways that improved the process: on predicting tests I hadn't been
   shown, and on a quiz that was really about a fake's internals.

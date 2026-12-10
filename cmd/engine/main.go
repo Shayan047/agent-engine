@@ -60,6 +60,8 @@ func main() {
 		log.Fatal(err)
 	}
 	deliver := func(ctx context.Context, row store.OutboxRow) error {
+		// The request is on its way to the provider: nothing delivered yet.
+		time.Sleep(stepDelay / 2)
 		if err := mailbox.Send(ctx, row.ID, row.Payload); err != nil {
 			return err
 		}

@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 2 — Safe tool calls (idempotency keys, outbox)
-- Last chunk: 2.7 outbox sender (done 2026-12-09)
-- Next: 2.8 chaos v2 (then end-of-stage review). Stage 3 todo: lock around Migrate (parallel test packages raced on 002, 003, 004)
+- Last chunk: 2.8 chaos test v2 (done 2026-12-09) — all stage 2 chunks done
+- Next: end-of-stage review (6 questions) → stage 2 recap, README, final stage-2.md → stage 3 plan. Stage 3 todo: lock around Migrate (parallel test packages raced on 002, 003, 004)
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -128,6 +128,10 @@
 - **Head-of-line blocking** — SendPending stops the whole pass at the first failed delivery: if email #1 fails, the other 49 aren't even tried that pass. Provider down → they'd fail anyway; but ONE bad email (a "poison message", e.g. an invalid address) blocks the queue forever
 - **Two senders** — both read row 17 as unsent and both deliver BEFORE either marks it; a conditional `UPDATE … WHERE sent_at IS NULL` can't undo the 2nd email. The fix must stop B from picking row 17 up. One sender only for now
 - **`sent_at` is an UPDATE, and that's fine** — the outbox is a to-do list, not the diary; append-only is only for `events`
+- **Chaos v2: delivery invariants** — keep killing until runs completed AND every outbox row marked sent; then **no email lost** (the outbox id SAVED in each run's diary arrived ≥ 1 time) and **no ghost** (every delivered email for these runs is one a saved step asked for). Duplicates only logged. Typical: 10 queued → 10–11 delivered, 0 lost, 0 ghosts — `internal/chaos → TestChaosKillWorker`
+- **Check by the diary's id, not "did order X get any email"** — two refunds on one order: run 5's email arrives twice, run 9's never → "any email for 777?" says yes. A duplicate of one hides the loss of another
+- **Lost vs ghost** — lost: the diary asked for an email that never arrived. Ghost: an email arrived that the diary never asked for (e.g. outbox row saved, step not saved, replay saves another → two different emails). Impossible with one-transaction Enqueue; the test guards that promise against future changes
+- **Tests protect promises, not just today's code** — we check guarantees we believe are solid because someone may change the code later, and because a test seen failing is evidence while reasoning is only belief. Planted mark-first → caught 3/3 (after adding the request's travel time on the way TO the provider; before that the window was ms wide)
 - **Money in cents** — store 5000, not 50.00: floats can't hold 0.10 exactly and rounding errors pile up
 - **`_` parameter** — receive a value but don't use it (`func(ctx context.Context, _ string)`); Go rejects unused variables, not `_`
 - **`sync.WaitGroup`** — makes the test wait until all goroutines finished, like `await Promise.all` but carries no results (each goroutine writes its own slot `ids[i]`)
@@ -159,6 +163,7 @@
 - **Deliver then mark instead of mark then deliver** — a duplicate email is better than a lost one for a refund confirmation; mark-first would lose it forever on a crash.
 - **Sender as a goroutine inside the worker program instead of a separate program** — one process to run and kill; the chaos test covers it for free. Cost: the sender dies whenever the worker does.
 - **Stop the pass at the first failed delivery** — simplest, keeps order. Cost: head-of-line blocking; one poison message stalls everything (open).
+- **"No email lost" checked by the diary's saved outbox id instead of per order/customer** — per order, one email's duplicate can hide another email's loss.
 - **Random process kills instead of hand-picked crash points** — hand-picked points only test the spots we thought of; random kills land in places we didn't (mid-transaction, mid-finish). Cost: slower (~6–8 s) and results vary run to run.
 - **Check invariants at the end instead of expected events per kill** — we can't know where a kill landed; we can always check "nothing is broken".
 - **Model the reply's travel time in the fake tools** — without it the dangerous window is a few ms and random kills almost never hit it: a green test that proves nothing.
@@ -188,6 +193,7 @@
 - `internal/agents/refund.go → Refund (refund step)` — sends Step's key to `stripe.Refund`, returns Stripe's id; `CrashInside` fails right after Stripe answered, before Step can save.
 - `internal/engine/outbox.go → Enqueue` — replay if saved; else Begin → EnqueueOutbox(tx) → AppendEvent(tx) → Commit; ErrConflict → deferred Rollback drops the outbox row too.
 - `internal/engine/sender.go → SendPending` — for each unsent row: deliver, then MarkSent; crash between = delivered again (at-least-once); a failed delivery ends the pass.
+- `internal/chaos/chaos_test.go → TestChaosKillWorker (2.8 invariants)` — per run: deliveries(saved email id) ≥ 1; then one query: mailbox rows for our runs whose message id isn't a saved one = ghosts, must be 0.
 - `internal/chaos/chaos_test.go → TestChaosKillWorker` — kill loop (start → random sleep → Kill → Wait), then invariants per run; emails only logged.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
@@ -203,10 +209,10 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 
 
 - **Repeat keeps the same message id** — thought a resend gets a new id; it's the SAME outbox row re-read (still unsent), so the same message id → the receiver can recognise it. Only the receiver's own row id is new. `❌12-09`
-- **Head-of-line blocking** — "failed rows are retried every pass" is true, but the pass STOPS at the first failure: the other 49 aren't tried; one bad email blocks the queue forever. `⚠️12-09`
 - **Mark-first trade-off** — "depends on the requirement" needs the examples: lost marketing/notice = fine (at-most-once ok); lost password reset or legal receipt = not fine (at-least-once). `⚠️12-09`
 
 **L1 (due 2026-12-10)**
+- **Head-of-line blocking** — "failed rows are retried every pass" is true, but the pass STOPS at the first failure: the other 49 aren't tried; one bad email blocks the queue forever. `⚠️12-09 ✅12-09`
 - **Chaos kill timing** — kills must land WHILE work happens; every 10 ms they land during startup → nothing done → green test, nothing tested (not just "fixed instead of random"). `⚠️12-09 ✅12-09`
 - **Key expiry** — expired key → Stripe sees a "new" refund → 2nd refund. "Retry within 24h" can't be guaranteed (workers down all weekend). Fix: know when the step was first attempted; if past the window, check the real state before acting, or stop and ask a human. `⚠️12-08 ✅12-09`
 
@@ -245,4 +251,5 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 - **"Can you get exactly-once calls to an external API?"** — Not the calls: a crash between the call and recording it forces a retry, so calls are at-least-once. What you can get is an exactly-once effect: send a stable idempotency key so the provider turns the repeat into a no-op and returns the original result.
 - **"How do you test crash safety?"** — Kill the real process at random moments over and over, then check invariants (every run finished, each side effect happened once) rather than expected steps. Make sure kills can land in the dangerous window (after the side effect, before the save), and break the code on purpose once to see the test fail.
 - **"How do you update a database and send a message without losing either?"** — Transactional outbox: write the data and a "message to send" row in one database transaction, and let a separate relay deliver the rows. Delivery is at-least-once, so the message carries the row id and the consumer ignores ids it has already processed.
+- **"How do you know your test would actually catch the bug?"** — Break the code on purpose and watch the test fail (we planted random keys and mark-first; both caught). A test that has never failed might be testing nothing — like our first chaos test, green while no kill ever hit the dangerous window.
 - **"What is a transaction?"** — A group of writes that is all-or-nothing: they all become visible at commit, or none do; if the client crashes before commit, Postgres discards them. It can't undo side effects outside the database, like a payment.

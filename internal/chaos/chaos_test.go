@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Shayan047/agent-engine/internal/db"
+	"github.com/Shayan047/agent-engine/internal/fakemail"
 	"github.com/Shayan047/agent-engine/internal/fakestripe"
 	"github.com/Shayan047/agent-engine/internal/store"
 )
@@ -38,6 +39,10 @@ func TestChaosKillWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	stripe, err := fakestripe.New(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailbox, err := fakemail.New(ctx, pool)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,15 +84,19 @@ func TestChaosKillWorker(t *testing.T) {
 		}
 		return cmd
 	}
-	completed := func() int {
-		var n int
+	// Finished = every run completed AND every one of their emails marked sent
+	// (a run can complete before the sender has delivered its email).
+	finished := func() bool {
+		var completed, unsent int
 		pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE agent = $1 AND status = 'completed'`,
-			agent).Scan(&n)
-		return n
+			agent).Scan(&completed)
+		pool.QueryRow(ctx, `SELECT count(*) FROM outbox o JOIN runs r ON r.id = o.run_id
+			WHERE r.agent = $1 AND o.sent_at IS NULL`, agent).Scan(&unsent)
+		return completed == numRuns && unsent == 0
 	}
 
 	kills := 0
-	for kills < maxKills && completed() < numRuns {
+	for kills < maxKills && !finished() {
 		cmd := startWorker()
 		time.Sleep(time.Duration(150+rand.IntN(450)) * time.Millisecond)
 		cmd.Process.Kill() // instant: no cleanup, open transactions abandoned
@@ -95,9 +104,9 @@ func TestChaosKillWorker(t *testing.T) {
 		kills++
 	}
 	// One calm worker finishes the rest (if the kills didn't leave anything).
-	if completed() < numRuns {
+	if !finished() {
 		cmd := startWorker()
-		for completed() < numRuns && ctx.Err() == nil {
+		for !finished() && ctx.Err() == nil {
 			time.Sleep(100 * time.Millisecond)
 		}
 		cmd.Process.Kill()
@@ -105,7 +114,8 @@ func TestChaosKillWorker(t *testing.T) {
 	}
 
 	// 4. The invariants: true no matter WHERE the kills landed.
-	moneyMoved, emailsQueued := 0, 0
+	moneyMoved, emailsQueued, deliveries := 0, 0, 0
+	var savedEmails []int64 // the outbox row id each run's SAVED email step points to
 	for i, runID := range runIDs {
 		if status, _ := store.RunStatus(ctx, pool, runID); status != "completed" {
 			t.Errorf("run %d: status %q, want completed", runID, status)
@@ -117,13 +127,21 @@ func TestChaosKillWorker(t *testing.T) {
 		}
 		history, _ := store.LoadHistory(ctx, pool, runID)
 		var steps []string
+		var savedEmail int64
 		for _, ev := range history {
 			if ev.Type == "StepCompleted" {
-				var p struct{ Name string }
+				var p struct {
+					Name   string
+					Result json.RawMessage
+				}
 				json.Unmarshal(ev.Payload, &p)
 				steps = append(steps, p.Name)
+				if p.Name == "email" {
+					json.Unmarshal(p.Result, &savedEmail) // Enqueue saves the outbox row id
+				}
 			}
 		}
+		savedEmails = append(savedEmails, savedEmail)
 		if got := strings.Join(steps, ","); got != "decide,refund,email" {
 			t.Errorf("run %d: saved steps %q, want decide,refund,email", runID, got)
 		}
@@ -134,10 +152,28 @@ func TestChaosKillWorker(t *testing.T) {
 		if queued != 1 {
 			t.Errorf("run %d: %d emails queued in the outbox, want exactly 1", runID, queued)
 		}
+		// No email lost: the saved step's email arrived at least once.
+		n, _ = mailbox.Deliveries(ctx, savedEmail)
+		deliveries += n
+		if n < 1 {
+			t.Errorf("run %d: email (message id %d) never arrived", runID, savedEmail)
+		}
+	}
+
+	// No ghost emails: everything the mailbox got for OUR runs belongs to a
+	// SAVED email step (an email for a rolled-back step would show up here).
+	var ghosts int
+	pool.QueryRow(ctx, `SELECT count(*) FROM fake_mailbox m
+		JOIN outbox o ON o.id = m.message_id
+		JOIN runs r ON r.id = o.run_id
+		WHERE r.agent = $1 AND NOT (m.message_id = ANY($2))`, agent, savedEmails).Scan(&ghosts)
+	if ghosts != 0 {
+		t.Errorf("%d emails delivered for email steps that were never saved", ghosts)
 	}
 
 	// 5. Information: how often the outside world was called.
 	stripeCalls := strings.Count(output.String(), "🔴 Stripe")
-	t.Logf("%d kills · %d runs · Stripe called %d times, money moved %d times · emails queued %d times",
-		kills, numRuns, stripeCalls, moneyMoved, emailsQueued)
+	t.Logf("%d kills · %d runs · Stripe called %d times, money moved %d times · "+
+		"emails queued %d, delivered %d (%d duplicates)",
+		kills, numRuns, stripeCalls, moneyMoved, emailsQueued, deliveries, deliveries-emailsQueued)
 }
