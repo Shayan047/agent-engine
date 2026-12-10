@@ -228,7 +228,7 @@ to make them impossible.
      `engine.Enqueue` begins **and** commits (whoever opens a transaction commits it), and
      `store.EnqueueOutbox` only writes the row inside it.
 
-### 2.7 Outbox sender — `(see commit for 2.7)`
+### 2.7 Outbox sender — `c4bb7f5`
 
 - **Before the code, my question:** "Two senders both deliver = two updates of `sent_at`?" → yes,
   but the harm happened earlier: both deliveries go out **before** either update, and a
