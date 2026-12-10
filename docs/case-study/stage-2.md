@@ -228,6 +228,33 @@ to make them impossible.
      `engine.Enqueue` begins **and** commits (whoever opens a transaction commits it), and
      `store.EnqueueOutbox` only writes the row inside it.
 
+### 2.7 Outbox sender — `(see commit for 2.7)`
+
+- **Before the code, my question:** "Two senders both deliver = two updates of `sent_at`?" → yes,
+  but the harm happened earlier: both deliveries go out **before** either update, and a
+  conditional update can't undo the second email.
+- **Claude built:** `sent_at` on the outbox (migration 004); a fake mailbox that keeps every
+  delivery, repeats included; `SendPending` (deliver each unsent row, **then** mark it sent) and
+  `RunSender`, a loop started as a goroutine inside the worker program; a pause after delivery
+  so kills can land between "delivered" and "marked".
+- **First real numbers:** chaos run → 10 emails queued, 10 marked sent, **12 delivered**, 0 lost.
+- **New to me:** deliver-then-mark = at-least-once, mark-then-deliver = at-most-once and the
+  choice is a business one; head-of-line blocking; a repeat keeps the same message id.
+- **Asked by me:** that every chunk's case-study entry is written as we go, and that the DB is
+  cleared before every demo, with a note on what data the demo needs.
+- **Prediction (sender test: crash after delivering "first", then two normal passes):** passes
+  ✅ (first delivered twice, second once, pass 3 delivers nothing). Message id ❌: I said the
+  repeat gets a new id. It's the same outbox row re-read, so the same message id; only the
+  mailbox's own row is new.
+- **Quiz:**
+  1. "Mark first, a lost email doesn't matter" ⚠️: I said it depends on the requirement, without
+     examples (lost marketing email = fine; lost password reset = not).
+  2. Provider down for an hour with 50 queued ⚠️: I said failed rows are retried every pass, but
+     missed that the pass stops at the first failure, so the other 49 are never tried, and one
+     bad email would block the queue forever.
+  3. Removing the pause after delivery ✅: kills would almost never land between delivery and
+     marking, duplicates would drop to ~0, and the test would stop testing the sensitive part.
+
 ## Cases covered so far
 
 - A shop retry after a lost reply → same run, not a second one (2.1).
@@ -240,12 +267,18 @@ to make them impossible.
   order (2.5).
 - Run replays, crashes and stale workers can no longer repeat the email: exactly one "send this
   email" row per run, checked by the chaos test (2.6).
+- Queued emails are delivered, and a crash can't lose one: at worst it's delivered twice, with
+  the same message id (2.7).
 
 ## Cases still open (as of 2.5)
 
-- **Queued emails are not delivered yet** (2.6 only writes them down).
-- **Whoever delivers outbox rows** can crash after sending and before recording it → a repeat;
-  the email provider can't recognise it (spotted by me before 2.6 was built).
+- **Duplicate emails from the sender:** a crash between delivering and marking sent delivers it
+  again; our fake mailbox (like many providers) doesn't drop repeats (spotted by me before 2.6;
+  measured in 2.7: 12 deliveries for 10 emails).
+- **One bad email blocks the whole queue:** the sender stops each pass at the first failed
+  delivery.
+- **Two senders** would deliver the same row twice.
+- **Nobody notices** a sender that's down: emails silently pile up.
 - **Deploying new code mid-run** that inserts a step before an unsaved one shifts positions →
   a new key → a second refund; the name check can't see it (found by me in the 2.2 quiz).
 - **Expired keys:** a run resumed more than ~24 hours after crashing inside the refund sends a
@@ -272,6 +305,8 @@ to make them impossible.
   attempt's timestamp (intent-first) and stop for a human when the key may have expired.
 - **Chaos kill timing.** Thought 10 ms kills only remove randomness; the real problem is that
   nothing gets done between kills.
+- **Message id on a repeat.** Thought a resend gets a new id; it re-reads the same outbox row.
+- **Head-of-line blocking.** Saw the retry, missed that one failure stops the whole pass.
 - **Stale worker refusal.** Thought it worked by "select first, insert later"; it's the unique
   `(run_id, seq)` key refusing the INSERT, and the rollback taking the outbox row along.
 - **Our transaction can't undo the outside world.** I first framed it as a timing problem
@@ -290,6 +325,7 @@ to make them impossible.
 - Guessed that intent-first stays append-only (two rows, not an update).
 - Noticed our worker can't tell a fresh refund from a replayed answer.
 - Predicted all three chaos numbers (Stripe calls, money moved, emails) with the right reasons.
+- Explained exactly why the chaos test needs the pause after delivery (2.7 Q3).
 - Spotted the outbox's own weak point (the deliverer crashing between send and record) before it was built.
 - Pushed back twice in ways that improved the process: on predicting tests I hadn't been
   shown, and on a quiz that was really about a fake's internals.
@@ -318,5 +354,6 @@ to make them impossible.
 - After grading, Claude stops and asks me to reply "next" instead of starting the next chunk,
   because I often have follow-ups.
 - Quizzes ask about the contract the engine relies on, not about how a test fake is built.
+- From 2.7: the case study is updated after every chunk, and the DB is cleared before every demo.
 - When I stop mid-chunk, Claude leaves a note so the next session starts by sending me back to
   the message I didn't read.

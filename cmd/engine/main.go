@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"time"
@@ -11,7 +12,9 @@ import (
 	"github.com/Shayan047/agent-engine/internal/agents"
 	"github.com/Shayan047/agent-engine/internal/db"
 	"github.com/Shayan047/agent-engine/internal/engine"
+	"github.com/Shayan047/agent-engine/internal/fakemail"
 	"github.com/Shayan047/agent-engine/internal/fakestripe"
+	"github.com/Shayan047/agent-engine/internal/store"
 )
 
 func main() {
@@ -49,6 +52,24 @@ func main() {
 	registry := engine.Registry{
 		agentName: agents.Refund(agents.RefundOptions{Stripe: stripe, StepDelay: stepDelay}),
 	}
+
+	// The outbox sender runs next to the run loop, in its own goroutine: it
+	// delivers queued emails to the (fake) provider, then marks them sent.
+	mailbox, err := fakemail.New(ctx, pool)
+	if err != nil {
+		log.Fatal(err)
+	}
+	deliver := func(ctx context.Context, row store.OutboxRow) error {
+		if err := mailbox.Send(ctx, row.ID, row.Payload); err != nil {
+			return err
+		}
+		fmt.Printf("   🔴 email (fake) → delivered, message id %d\n", row.ID)
+		// The provider's "ok" is still on its way back: a crash here means
+		// delivered but not marked sent (the chaos test needs this window).
+		time.Sleep(stepDelay / 2)
+		return nil
+	}
+	go engine.RunSender(ctx, pool, "email", deliver, pollEvery, log.Printf)
 
 	// No Ctrl+C handling on purpose: Ctrl+C kills the process instantly,
 	// exactly like a crash. Restart it and watch it resume.

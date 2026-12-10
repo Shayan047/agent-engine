@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 2 — Safe tool calls (idempotency keys, outbox)
-- Last chunk: 2.6 outbox write (done 2026-12-09)
-- Next: 2.7 outbox sender · 2.8 chaos v2. Stage 3 todo: lock around Migrate (parallel test packages raced on 002 and 003)
+- Last chunk: 2.7 outbox sender (done 2026-12-09)
+- Next: 2.8 chaos v2 (then end-of-stage review). Stage 3 todo: lock around Migrate (parallel test packages raced on 002, 003, 004)
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -122,6 +122,12 @@
 - **Every arrow needs a side that remembers ids** — our engine remembers the shop's keys (we're a service), Stripe remembers ours (we're a client), a Kafka consumer remembers message ids
 - **Decoupling** — sender down for a day → runs still complete (their job was only to write the to-do row), emails just wait in the outbox. Old design: provider down → email step fails → run stays running and is retried every pass for a day
 - **`EnqueueOutbox` takes `pgx.Tx`, not the pool** — the signature makes "outbox row outside a transaction" impossible to write — `internal/store → EnqueueOutbox`
+- **Outbox sender** — a goroutine in the worker program: each pass reads unsent rows (`sent_at IS NULL`), delivers each, THEN marks it sent. Keeps nothing in memory; the outbox table is its to-do list — `internal/engine → SendPending / RunSender`
+- **Deliver then mark = at-least-once** — a crash between the two leaves the row "unsent" → delivered again next pass (chaos run: 10 queued, 10 marked, 12 delivered, 0 lost). Mark then deliver = at-most-once: a crash loses the email forever. Which is worse, a missing or a duplicate message, is a BUSINESS choice per message (lost "your order was viewed" = fine; lost password-reset or legally required receipt = not fine)
+- **A repeat carries the SAME message id** — the sender re-reads the SAME outbox row (17) because it's still unsent; message id = outbox row id → 17 again. Only the receiver's own row (fake_mailbox.id) is new. That's what lets a receiver drop repeats
+- **Head-of-line blocking** — SendPending stops the whole pass at the first failed delivery: if email #1 fails, the other 49 aren't even tried that pass. Provider down → they'd fail anyway; but ONE bad email (a "poison message", e.g. an invalid address) blocks the queue forever
+- **Two senders** — both read row 17 as unsent and both deliver BEFORE either marks it; a conditional `UPDATE … WHERE sent_at IS NULL` can't undo the 2nd email. The fix must stop B from picking row 17 up. One sender only for now
+- **`sent_at` is an UPDATE, and that's fine** — the outbox is a to-do list, not the diary; append-only is only for `events`
 - **Money in cents** — store 5000, not 50.00: floats can't hold 0.10 exactly and rounding errors pile up
 - **`_` parameter** — receive a value but don't use it (`func(ctx context.Context, _ string)`); Go rejects unused variables, not `_`
 - **`sync.WaitGroup`** — makes the test wait until all goroutines finished, like `await Promise.all` but carries no results (each goroutine writes its own slot `ids[i]`)
@@ -150,6 +156,9 @@
 - **Retry returns the existing run id instead of an error** — the shop just needs its tracking number; an error would make it think the start failed and retry or escalate forever.
 - **Outbox for email instead of sending inside the step** — the provider has no keys, so a repeat can't be made harmless at the receiver; recording the intent in our own transaction makes the run's repeats harmless, and moves the remaining duplicate risk to one place (the sender).
 - **`Enqueue` as its own kind of step instead of an option on Step** — it needs its own transaction around two writes; Step's live branch is a single pool write. Both share the replay code (`replay`).
+- **Deliver then mark instead of mark then deliver** — a duplicate email is better than a lost one for a refund confirmation; mark-first would lose it forever on a crash.
+- **Sender as a goroutine inside the worker program instead of a separate program** — one process to run and kill; the chaos test covers it for free. Cost: the sender dies whenever the worker does.
+- **Stop the pass at the first failed delivery** — simplest, keeps order. Cost: head-of-line blocking; one poison message stalls everything (open).
 - **Random process kills instead of hand-picked crash points** — hand-picked points only test the spots we thought of; random kills land in places we didn't (mid-transaction, mid-finish). Cost: slower (~6–8 s) and results vary run to run.
 - **Check invariants at the end instead of expected events per kill** — we can't know where a kill landed; we can always check "nothing is broken".
 - **Model the reply's travel time in the fake tools** — without it the dangerous window is a few ms and random kills almost never hit it: a green test that proves nothing.
@@ -178,6 +187,7 @@
 - `internal/fakestripe/fakestripe.go → Refund` — insert with the key; no row back → compare order + amount: same → return the first refund id, different → `ErrKeyReused`.
 - `internal/agents/refund.go → Refund (refund step)` — sends Step's key to `stripe.Refund`, returns Stripe's id; `CrashInside` fails right after Stripe answered, before Step can save.
 - `internal/engine/outbox.go → Enqueue` — replay if saved; else Begin → EnqueueOutbox(tx) → AppendEvent(tx) → Commit; ErrConflict → deferred Rollback drops the outbox row too.
+- `internal/engine/sender.go → SendPending` — for each unsent row: deliver, then MarkSent; crash between = delivered again (at-least-once); a failed delivery ends the pass.
 - `internal/chaos/chaos_test.go → TestChaosKillWorker` — kill loop (start → random sleep → Kill → Wait), then invariants per run; emails only logged.
 - `internal/store/events.go → AppendEvent` — inserts event #seq; a unique-key clash (Postgres code 23505) becomes `ErrConflict`, so exactly one writer wins.
 
@@ -191,9 +201,13 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, never a refund Stripe already made; that's why the gap between "Stripe refunded" and "our event saved" exists at all, and why only an idempotency key (not a transaction) makes the repeat safe. (Rephrased 12-08: ask about this core idea, not about the fake's internals.) Scenario: BEGIN → call Stripe (money leaves) → crash before COMMIT → our rollback erases OUR event only → replay calls Stripe again → without a key, a 2nd refund. One transaction can't replace the key; it also holds a DB connection open during a slow network call. `⚠️12-08 ⚠️12-09`
 
-- **Chaos kill timing** — kills must land WHILE work happens; every 10 ms they land during startup → nothing done → green test, nothing tested (not just "fixed instead of random"). `⚠️12-09`
+
+- **Repeat keeps the same message id** — thought a resend gets a new id; it's the SAME outbox row re-read (still unsent), so the same message id → the receiver can recognise it. Only the receiver's own row id is new. `❌12-09`
+- **Head-of-line blocking** — "failed rows are retried every pass" is true, but the pass STOPS at the first failure: the other 49 aren't tried; one bad email blocks the queue forever. `⚠️12-09`
+- **Mark-first trade-off** — "depends on the requirement" needs the examples: lost marketing/notice = fine (at-most-once ok); lost password reset or legal receipt = not fine (at-least-once). `⚠️12-09`
 
 **L1 (due 2026-12-10)**
+- **Chaos kill timing** — kills must land WHILE work happens; every 10 ms they land during startup → nothing done → green test, nothing tested (not just "fixed instead of random"). `⚠️12-09 ✅12-09`
 - **Key expiry** — expired key → Stripe sees a "new" refund → 2nd refund. "Retry within 24h" can't be guaranteed (workers down all weekend). Fix: know when the step was first attempted; if past the window, check the real state before acting, or stop and ask a human. `⚠️12-08 ✅12-09`
 
 **L2 (due 2026-12-11)**
