@@ -21,7 +21,7 @@ one takes over.
 
 ## Chunk by chunk
 
-### 3.1 Migration lock
+### 3.1 Migration lock — `dfd91a4`
 
 - **Claude built:** `Migrate` takes one connection, asks Postgres for an advisory lock (number
   727001, a constant in the code), checks and applies the files, unlocks. The two fake services
