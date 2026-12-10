@@ -59,15 +59,53 @@ one takes over.
   3. What the loser of an optimistic clash has already done ✅ (the LLM call and the refund call),
      and that locking first avoids the wasted work.
 
+### 3.2 Claim a run
+
+- **Claude built:** a `claimed_by` column on `runs` (migration 005) and `ClaimRun`: one SQL
+  statement finds the oldest free run, locks it, writes the worker's name and returns it. Not
+  used by the worker loop yet.
+- **What I asked / said:**
+  - Summed it up myself before the code: the row lock lasts milliseconds, so the column has to be
+    written inside it, for whoever checks later ✅.
+  - "Why does it need agent names?" → a worker without the invoice code would claim an invoice
+    run and keep it from the worker that has the code.
+  - "I thought we had a registry?" → yes, but each worker carries its own copy, compiled in; the
+    database stores only the agent's name.
+  - "So today it's always 20 claims, because we don't mimic crashes?" ✅ and the code couldn't
+    handle them yet either: `claimed_by` is never emptied.
+  - "With only 1 run, B waits, right?" → no, it gets "nothing to claim" at once.
+- **New to me:** `FOR UPDATE`, `SKIP LOCKED`, and that a short lock and a lasting mark do two
+  different jobs.
+- **Tested / demoed:**
+  - 5 workers, 20 runs: 20 claims, split unevenly (3, 9, 2, 3, 3 in my run).
+  - One row locked halfway through a claim: the other worker takes the next run in 0.04 s.
+  - Broken on purpose: without `FOR UPDATE SKIP LOCKED`, 50 claims for 20 runs, some claimed 4
+    times. With `FOR UPDATE` alone, no double claims, but the second worker waits (test gave up
+    after 3 s).
+- **Predictions:** the split depends on luck ✅; more claims without the lock ✅; B waits for the
+  locked row ❌ (it skips it).
+- **Quiz:**
+  1. "Keep the row lock for the whole run instead of a column" ❌. I found the idea sensible, and
+     asked a fair question back: isn't the run just as reserved with the column? Yes, but a lock
+     needs an open transaction the whole time. Claude checked it on our tables: while one
+     connection holds the run's row lock, saving a step from another one blocks.
+  2. A crashes and restarts with the same name ⚠️. I reasoned through both cases but didn't
+     decide. A doesn't get its run back: its own name isn't empty. Refund, no email, stuck.
+  3. Sender crashes between delivering and marking ✅: same row, same message id, so the provider
+     can drop the repeat.
+
 ## Cases covered so far
 
+- Several workers claiming at the same instant: every run goes to exactly one of them.
+- A worker stopped halfway through a claim doesn't hold up the others.
 - Several processes starting at the same time on a database that needs migrating.
 - A worker crashing in the middle of a migration while others wait.
 
 ## Cases still open
 
 - A worker that **freezes** while holding the migration lock: the others wait with no time limit.
-- **Several workers** still pick the same run: duplicated LLM calls and wasted work.
+- **A crashed worker's claim** stays forever: its run never finishes, even if that worker restarts.
+- The worker loop doesn't claim yet, so **several workers** still pick the same run: duplicated LLM calls and wasted work.
 - **Two senders** would deliver the same outbox row twice.
 - Everything listed as open at the end of stage 2, except the migration race.
 
@@ -78,14 +116,26 @@ one takes over.
 - **A lock doesn't refresh an answer you already have.** (3.1 Q1) If the check came before the
   wait, it's out of date after the wait.
 
+- **Row lock for the whole run vs a column.** Both reserve the run, so they looked equal to me. The
+  difference is what the reservation costs: an open transaction and a busy connection, versus a
+  saved value. (3.2 Q1)
+- **SKIP LOCKED.** I expected B to wait for A's locked row, twice (2 runs, then 1 run). It never
+  waits: the next free run, or nothing.
+
 ## Strong areas
 
+- Explained by myself why the lock alone isn't enough and the column is needed (3.2).
+- Pushed back on a quiz question with a real argument instead of guessing what Claude wanted.
 - Worked out that the lock lives in the database, not in a connection.
 - Predicted the five-worker test completely, with the right reasons.
 - Saw that committed migration files survive the crash of the worker that ran them.
 
 ## Key design decisions
 
+- Claim with a short row lock plus a `claimed_by` column, instead of a row lock held for the
+  whole run.
+- Find and mark in one statement; skip locked rows instead of queueing behind them.
+- A worker claims only runs of agents it has code for.
 - One lock around the whole of `Migrate`, taken before the check, inside `Migrate` itself so no
   worker can forget it.
 - A Postgres advisory lock rather than one chosen "migrator" worker: if that one were down,

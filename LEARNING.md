@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 3 — Multiple workers (leases, heartbeats). Chunks: 3.1 migration lock · 3.2 claim a run · 3.3 leases · 3.4 worker uses claims · 3.5 heartbeats · 3.6 stop when the lease is lost · 3.7 fencing tokens (explain from zero) · 3.8 safe senders · 3.9 chaos with 3 workers
-- Last: 3.1 migration lock (done 2026-12-10)
-- Next: 3.2 claim a run (`FOR UPDATE SKIP LOCKED`)
+- Last: 3.2 claim a run (done 2026-12-10); ClaimRun exists but the worker loop doesn't use it yet (3.4)
+- Next: 3.3 leases (a claim gets an expiry time)
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -153,8 +153,15 @@
 - **`IF NOT EXISTS` races too** — two sessions running `CREATE TABLE IF NOT EXISTS` together: one gets an error. Seen with the lock removed (4 of 5 workers died)
 - **Holder killed vs frozen** — killed: the connection closes, Postgres frees the lock, the half-done file rolls back, earlier files stay (each has its own commit), the next worker continues from there. Frozen but connected: the lock is never freed, the others wait with no time limit
 - **Every worker migrates** — each one calls `Migrate` at every start; whoever gets the lock first finds work, the rest find none. The fakes create their own tables (they play other companies) and take the same lock
+- **Claiming a run** — find a free run and write our name on it in ONE statement (`UPDATE runs SET claimed_by … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED) RETURNING`). Listing runs reserves nothing; claiming does — `internal/store/runs.go → ClaimRun`
+- **`FOR UPDATE`** — a SELECT that locks the rows it picks, until the transaction ends. Without it: 20 runs got 50 claims (two workers read "free", both wrote their name, the second overwrote the first)
+- **`SKIP LOCKED`** — a locked row is treated as if it isn't there: never wait, take the next free run; only 1 run and it's locked → "nothing to claim" at once, ask again next pass. Without it, B stands in line behind A
+- **Row lock vs `claimed_by`** — the lock (milliseconds) makes sure only one worker can claim; the column (stays) tells later workers it's taken. The mark becomes visible at the same commit that ends the lock: no gap
+- **Claim only agents you have code for** — the registry is a map compiled into each worker; the DB stores only the agent's name. A worker claiming a run it can't execute would keep it from the ones that can (matters during a deploy)
+- **A claim without expiry is forever** — `claimed_by` is never emptied, so a crashed worker's run is stuck: not even the same worker gets it back after a restart, because the query wants `claimed_by IS NULL` (its own name isn't NULL)
 
 ## Why we chose this
+- **Short row lock + `claimed_by` column instead of holding the row lock for the whole run** — a lock lives only as long as its open transaction, so each run would keep one DB connection busy for minutes or days (default max 100; 1000 waiting runs can't fit). Worse: saving a step needs the run's row too (foreign key), so saves from another connection block; saved inside the same transaction, nothing is committed until the end and a crash loses ALL steps. The column costs nothing while the agent waits.
 - **Advisory lock around Migrate instead of one chosen "migrator" worker** — any worker may start first or be down; if the chosen one is down, nobody creates the tables. Letting all try, one at a time, always works.
 - **Lock before the check instead of only when there's work to do** — checking first saves a lock at startup, but its "not done" can be out of date after the wait; we start rarely, so the lock costs nothing.
 - **pgx instead of `database/sql` + `lib/pq`** — lib/pq is in maintenance mode; pgx is the actively maintained, Postgres-specific driver with a built-in pool. With lib/pq we'd get fewer fixes and no native pool.
@@ -197,6 +204,7 @@
 - **Docker Postgres for tests instead of mocks** — the engine's correctness depends on real Postgres behavior (transactions, constraints); a mock would hide exactly the bugs we care about.
 
 ## Code to know
+- `internal/store/runs.go → ClaimRun` — inner SELECT picks and locks the oldest unfinished, unclaimed run of our agents (skipping locked ones); outer UPDATE writes our name; RETURNING hands it back. No row = nothing to claim (`ok=false`), not an error.
 - `internal/db/migrate.go → Migrate` — takes ONE connection, locks 727001, checks and applies the files on it, unlocks (the lock belongs to the connection).
 - `internal/db/db.go → Connect` — makes the (empty) pool, pings to prove Postgres is reachable, closes the pool and returns an error if not.
 - `internal/db/migrate.go → applyOne` — runs one SQL file and writes "done" in the same transaction: both happen or neither.
@@ -222,12 +230,15 @@ Spaced repetition: each spot has a level and a due date. Correct when due → le
 Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L5 monthly (mastered, still asked). Never removed.
 
 **L0 (ask at the next quiz)**
+- **Why not hold the row lock for the whole run** — thought it's the same as a `claimed_by` column, since the run is reserved either way. For the run yes; the difference is the COST of the reservation: a lock needs an open transaction = a busy connection the whole time, and steps can't be committed along the way (crash → all steps lost). A column is just a saved value. `❌12-10`
+- **SKIP LOCKED never waits** — predicted B waits for A's locked row. It takes the next free run, or gets "nothing" at once if there is none. Waiting is what plain FOR UPDATE does. `❌12-10`
+- **A claim blocks its own owner too** — A crashes and restarts with the same name: the query asks for `claimed_by IS NULL`, so A doesn't get run 1 back either. Refund done, no email, stuck forever → a claim needs an expiry. Worked out both branches, didn't commit to one. `⚠️12-10`
 - **A lock doesn't refresh an old check** — "check first, lock only if not done": B checks ("no"), waits for A's lock, then acts on the old "no" and runs the migration again → error. They don't run at the same time; B runs second, on stale info. Fix: check (again) AFTER getting the lock. `⚠️12-10`
 - **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. A temporary error: Step saves nothing and returns it → **Execute** sees it and does nothing (FinishRun is NOT called at all) → next RunWorker pass (~1s) → Resume → Step redoes it. Finding run 42 = **RunWorker** (via ListRunning). Skipping the refund = **Step**, NOT the agent code (the agent code only lists the steps). Step keys: **Step BUILDS** the key, the **work function** (agent developer's code) SENDS it to Stripe — same split: Step decides, work acts. Outbox: `store.EnqueueOutbox` WRITES the row; `engine.Enqueue` OWNS the transaction (begins AND commits: "whoever opens it commits it"); Step isn't involved — Enqueue is a sibling kind of step. Review 12-10: 4 of 5 right; said Execute *notices* the unfinished run → that's **RunWorker** (it finds; Execute is handed the id). `⚠️12-07 ⚠️12-07 ⚠️12-08 ⚠️12-08 ⚠️12-08 ❌12-08 ⚠️12-09 ⚠️12-10`
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, never a refund Stripe already made; that's why the gap between "Stripe refunded" and "our event saved" exists at all, and why only an idempotency key (not a transaction) makes the repeat safe. (Rephrased 12-08: ask about this core idea, not about the fake's internals.) Scenario: BEGIN → call Stripe (money leaves) → crash before COMMIT → our rollback erases OUR event only → replay calls Stripe again → without a key, a 2nd refund. One transaction can't replace the key; it also holds a DB connection open during a slow network call. Review 12-10: right that Stripe's DB is separate and a rollback can't reach it; missed the end of the story (replay calls Stripe AGAIN → 2nd refund) and said the fix is moving both outside the transaction. Moving them doesn't close the gap; only the key does. `⚠️12-08 ⚠️12-09 ⚠️12-10`
-- **Repeat keeps the same message id** — thought a resend gets a new id; it's the SAME outbox row re-read (still unsent), so the same message id → the receiver can recognise it. Only the receiver's own row id is new. Review 12-10: knew it's sent twice and that a key lets the provider recognise it; the SAME-id part wasn't asked directly, so it stays due. `❌12-09`
 
 **L1 (due 2026-12-11)**
+- **Repeat keeps the same message id** — thought a resend gets a new id; it's the SAME outbox row re-read (still unsent), so the same message id → the receiver can recognise it. Only the receiver's own row id is new. Review 12-10: knew it's sent twice and that a key lets the provider recognise it; the SAME-id part wasn't asked directly, so it stays due. `❌12-09 ✅12-10`
 - **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease). Review 12-10: explained what the rule protects (no two "step 3" rows), not what it doesn't (both workers already did the step) or when a lock is better (frequent clashes, expensive steps). `⚠️12-07 ✅12-07 ✅12-07 ⚠️12-10 ✅12-10`
 - **Mark-first trade-off** — "depends on the requirement" needs the examples: lost marketing/notice = fine (at-most-once ok); lost password reset or legal receipt = not fine (at-least-once). `⚠️12-09 ✅12-10`
 
@@ -255,6 +266,7 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 - **Leaked transaction ≠ crash** — no crash = connection stays open, Postgres frees nothing; leaks drain the pool until the engine freezes. `defer tx.Rollback` prevents it. `❌12-07 ✅12-07`
 
 ## Interview lines
+- **"How do several workers share a job table in Postgres?"** — Each worker claims one row in a single statement: `SELECT … FOR UPDATE SKIP LOCKED` picks a free row and locks it, and the same statement marks it with the worker's name. The lock only protects the claim itself (milliseconds); the mark is what reserves the job while it runs, so no connection is held.
 - **"What is this project?"** — A durable execution engine for LLM agents: it records every completed step in Postgres, so a crashed run resumes from its last step instead of starting over, and tool calls like payments never run twice. Like a small Temporal, built from scratch in Go.
 - **"What happens if the DB dies mid-run?"** — Anything not committed to Postgres is treated as not done; on recovery, replay re-runs that step. That's safe for pure steps, and for side effects like payments we add idempotency keys.
 - **"Optimistic vs pessimistic concurrency?"** — Optimistic: don't lock, detect the clash on write (we use a unique key on (run_id, seq)); cheap when clashes are rare. Pessimistic: lock first; better when clashes are frequent or wasted work is expensive, but needs expiry (leases) so a dead holder can't block forever.

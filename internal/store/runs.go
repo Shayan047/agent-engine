@@ -32,6 +32,37 @@ func ListRunning(ctx context.Context, pool *pgxpool.Pool) ([]RunRef, error) {
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[RunRef])
 }
 
+// ClaimRun marks the oldest free run as worker's own and returns it. ok is
+// false when there is nothing to claim.
+//
+// Only runs of the given agents are considered: claiming a run whose code
+// this worker doesn't have would keep it from the workers that do.
+//
+// Finding and marking are ONE statement. Two statements ("find a free run",
+// then "mark it") would let two workers find the same run before either marks it.
+func ClaimRun(ctx context.Context, pool *pgxpool.Pool, worker string, agents []string) (run RunRef, ok bool, err error) {
+	// FOR UPDATE:  lock the row while picking it, so nobody else can pick it.
+	// SKIP LOCKED: a row someone else is claiming right now is passed over,
+	//              instead of waiting in line while other runs sit free.
+	// The lock ends with this statement; claimed_by is what keeps later
+	// workers away, because they search for "claimed_by IS NULL".
+	err = pool.QueryRow(ctx,
+		`UPDATE runs SET claimed_by = $1
+		  WHERE id = (SELECT id FROM runs
+		               WHERE status = 'running' AND claimed_by IS NULL AND agent = ANY($2)
+		               ORDER BY id LIMIT 1
+		               FOR UPDATE SKIP LOCKED)
+		 RETURNING id, agent`,
+		worker, agents).Scan(&run.ID, &run.Agent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RunRef{}, false, nil // every run is finished, claimed or locked
+	}
+	if err != nil {
+		return RunRef{}, false, fmt.Errorf("store: claim run: %w", err)
+	}
+	return run, true, nil
+}
+
 // StartRun creates a run and writes its first event ("RunStarted"), and
 // returns the run id: the tracking number the caller gets back.
 //
