@@ -1,7 +1,7 @@
-# Stage 2 — Safe tool calls (record, in progress)
+# Stage 2 — Safe tool calls (record)
 
-Raw material for the final case study. Started 2026-12-07; this record covers up to chunk 2.5
-(2026-12-09). It is written from both sides: what Claude built and explained, and what I
+Raw material for the final case study. Dates: 2026-12-07 → 2026-12-10 (9 chunks, then the
+end-of-stage review). It is written from both sides: what Claude built and explained, and what I
 (Shayan) asked, got wrong, pushed back on and worked out myself.
 
 ## Goal
@@ -291,7 +291,31 @@ to make them impossible.
   3. One broken email at the front of the queue ✅: the pass stops on it every time, so everything
      behind it is never sent (a "poison" message, i.e. head-of-line blocking).
 
-## Cases covered so far
+## End-of-stage review (2026-12-10)
+
+Six mixed questions on stages 1 and 2, answered after rereading a numbered list of everything
+covered. Result: **3 fully correct, 3 partly.**
+
+1. **Who does what** ⚠️ 4 of 5 roles right (Resume, Step, Enqueue, FinishRun). I said Execute
+   notices the unfinished run; it's RunWorker. My best result on this topic so far.
+2. **"Skip the keys, call Stripe inside our transaction"** ⚠️ I explained why it fails (Stripe's
+   database is separate, so a rollback can't reach the refund). I missed the last step, the
+   replay refunding again, and said both should move outside the transaction. Only the key
+   closes the gap.
+3. **Sender crash + mark-first** ✅ Right on the repeat, and on the choice: never mark-first for
+   a password reset, fine for a newsletter. Missing detail: the resend carries the same id.
+4. **A random number outside a Step** ✅ I found the mismatch on replay, saw that sometimes
+   nothing goes wrong, and gave the fix (reuse the first run's number: "a real replay, not a
+   redo"). Added in the grading: the roll must be saved even when it says "no check". Otherwise
+   a crash inside the refund plus a different roll moves the refund to another position → a new
+   key → a second refund, and the name check sees nothing.
+5. **Unique `(run_id, seq)` instead of a lock** ⚠️ I explained what it protects (no duplicate
+   step in the diary), not what it doesn't (both workers have already done the step) or when
+   locking first is better.
+6. **"Why should I believe your green test?"** ✅ Kills landing during outside calls, modelled
+   network delay, and removing the key to watch the test catch double refunds.
+
+## Cases covered
 
 - A shop retry after a lost reply → same run, not a second one (2.1).
 - Several retries of the same request at the same instant → one run (2.1).
@@ -308,7 +332,7 @@ to make them impossible.
 - Under random real kills across the whole pipeline: every email arrives at least once and no
   email is ever delivered that the diary didn't ask for, checked by the chaos test (2.8).
 
-## Cases still open (as of 2.5)
+## Cases still open at the end of stage 2
 
 - **Duplicate emails from the sender:** a crash between delivering and marking sent delivers it
   again; our fake mailbox (like many providers) doesn't drop repeats (spotted by me before 2.6;
@@ -325,14 +349,16 @@ to make them impossible.
   test suite in 2.1).
 - **Several workers** would still pick the same run: duplicated LLM calls and wasted work.
 - **Repeated LLM calls after a crash** still cost money: the key protects Stripe, not the LLM bill.
+- **An unsaved random choice** that differs on replay can move the refund to another position → a
+  new key → a second refund (worked out from the stage review).
 
-## Weak areas so far: what I misunderstood → what made it click
+## Weak areas: what I misunderstood → what made it click
 
 - **Who does what (StartRun / RunWorker / Execute / Resume / Step / FinishRun).** Partly wrong
   4 times and once "no idea". I kept giving Resume or the agent code the job of skipping steps,
   and FinishRun the job of deciding. Helped by: the text diagram, the hook "Resume = Read,
   Step = Skip-or-do", and the 3-level picture (Execute → agent code → Step → work).
-  **Still at L0.**
+  **Still at L0**, but 4 of 5 roles right in the stage review.
 - **Check-then-act race.** I didn't see how a duplicate could happen if the DB "writes
   immediately". Clicked with the two-trips timeline and "the gap lasts until COMMIT".
 - **"No row" from an INSERT.** I read it as "safe to insert". Clicked when shown the same
@@ -349,7 +375,10 @@ to make them impossible.
   `(run_id, seq)` key refusing the INSERT, and the rollback taking the outbox row along.
 - **Our transaction can't undo the outside world.** I first framed it as a timing problem
   ("a delay before the insert"); clicked as a **place** problem: Stripe's refund lives in
-  Stripe's database.
+  Stripe's database. In the stage review I had the place right but the wrong fix (move both
+  outside the transaction); the key is what makes the repeat safe.
+- **Cost of optimistic concurrency.** I keep describing the clean diary and forget the wasted or
+  repeated real-world work. Back to L0 after the stage review.
 
 ## Strong areas
 
@@ -366,11 +395,13 @@ to make them impossible.
 - Explained exactly why the chaos test needs the pause after delivery (2.7 Q3).
 - Questioned whether a test that depends on a real provider would be useful (it wouldn't: flaky).
 - 2.8 quiz: 3 out of 3.
+- Can defend the chaos test in interview style, including how I know it catches the bug.
+- Picks a delivery guarantee per message from the business need (reset email vs newsletter).
 - Spotted the outbox's own weak point (the deliverer crashing between send and record) before it was built.
 - Pushed back twice in ways that improved the process: on predicting tests I hadn't been
   shown, and on a quiz that was really about a fake's internals.
 
-## Key design decisions (stage 2 so far)
+## Key design decisions
 
 - `INSERT … ON CONFLICT DO NOTHING` instead of SELECT-then-INSERT (no race window).
 - The caller chooses the run key instead of us matching on the input (two genuine refunds on
@@ -379,6 +410,9 @@ to make them impossible.
   an error, not a guess.
 - The key is required, not optional.
 - Step key = run id + position: not random (must survive the crash), not the name (loops).
+- Emails go through a transactional outbox: the request to send is saved with the step's event,
+  and a separate sender delivers it.
+- The sender delivers, then marks (at-least-once): a repeated email beats a lost one for this agent.
 - A fake Stripe with its own table and its own queries, never inside our transaction (a fake
   must not be safer than reality); a table rather than an HTTP server, so it survives kills.
 - In-step crashes simulated by failing the step in unit tests; real process kills only in the

@@ -1,9 +1,9 @@
 # LEARNING.md
 
 ## Where we are
-- Stage: 2 — Safe tool calls (idempotency keys, outbox)
-- Last chunk: 2.8 chaos test v2 (done 2026-12-09) — all stage 2 chunks done
-- Next: end-of-stage review (6 questions) → stage 2 recap, README, final stage-2.md → stage 3 plan. Stage 3 todo: lock around Migrate (parallel test packages raced on 002, 003, 004)
+- Stage: 2 — Safe tool calls: **done** (reviewed 2026-12-10)
+- Last: end-of-stage 2 review — 3 of 6 fully correct, 3 partly
+- Next: list the stage 3 chunks (multiple workers: leases, heartbeats) and wait for OK. Stage 3 todo: lock around Migrate (parallel test packages raced on 002, 003, 004)
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -12,6 +12,13 @@
 3. `Execute` finishes runs: completed / failed (permanent) / left running (temporary, retried); final event + status in one transaction.
 4. A polling worker finds unfinished runs by itself and resumes them after a real crash (Ctrl+C rehearsal).
 5. Known gaps: crash between a side effect and its save repeats it (stage 2), duplicate starts (stage 2), only one worker allowed (stage 3).
+
+**Stage 2 — Safe tool calls (done 2026-12-10)**
+1. `StartRun` takes the caller's idempotency key: a retry gets the same run back; the same key with a different request is refused (`ErrKeyReused`).
+2. `Step` hands its work a stable key (`run<id>-step<position>`); Stripe remembers it, so a refund repeated after a crash moves money once.
+3. Emails go through the outbox: "please send" + the step's event in one transaction (`Enqueue`), then a sender delivers and marks (at-least-once, same message id on a repeat).
+4. The chaos test kills the real worker at random moments and checks the invariants; two planted bugs (random key, mark-first) were both caught.
+5. Known gaps: duplicate emails from the sender, a poison message blocks the queue, two workers/senders double-act, a deploy mid-run shifts keys, keys expire.
 
 ## Topics we covered
 ### Big picture
@@ -202,14 +209,13 @@ Spaced repetition: each spot has a level and a due date. Correct when due → le
 Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L5 monthly (mastered, still asked). Never removed.
 
 **L0 (ask at the next quiz)**
-- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. A temporary error: Step saves nothing and returns it → **Execute** sees it and does nothing (FinishRun is NOT called at all) → next RunWorker pass (~1s) → Resume → Step redoes it. Finding run 42 = **RunWorker** (via ListRunning). Skipping the refund = **Step**, NOT the agent code (the agent code only lists the steps). Step keys: **Step BUILDS** the key, the **work function** (agent developer's code) SENDS it to Stripe — same split: Step decides, work acts. Outbox: `store.EnqueueOutbox` WRITES the row; `engine.Enqueue` OWNS the transaction (begins AND commits: "whoever opens it commits it"); Step isn't involved — Enqueue is a sibling kind of step. `⚠️12-07 ⚠️12-07 ⚠️12-08 ⚠️12-08 ⚠️12-08 ❌12-08 ⚠️12-09`
+- **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. A temporary error: Step saves nothing and returns it → **Execute** sees it and does nothing (FinishRun is NOT called at all) → next RunWorker pass (~1s) → Resume → Step redoes it. Finding run 42 = **RunWorker** (via ListRunning). Skipping the refund = **Step**, NOT the agent code (the agent code only lists the steps). Step keys: **Step BUILDS** the key, the **work function** (agent developer's code) SENDS it to Stripe — same split: Step decides, work acts. Outbox: `store.EnqueueOutbox` WRITES the row; `engine.Enqueue` OWNS the transaction (begins AND commits: "whoever opens it commits it"); Step isn't involved — Enqueue is a sibling kind of step. Review 12-10: 4 of 5 right; said Execute *notices* the unfinished run → that's **RunWorker** (it finds; Execute is handed the id). `⚠️12-07 ⚠️12-07 ⚠️12-08 ⚠️12-08 ⚠️12-08 ❌12-08 ⚠️12-09 ⚠️12-10`
+- **Our transaction can't undo the outside world** — a DB rollback undoes our rows, never a refund Stripe already made; that's why the gap between "Stripe refunded" and "our event saved" exists at all, and why only an idempotency key (not a transaction) makes the repeat safe. (Rephrased 12-08: ask about this core idea, not about the fake's internals.) Scenario: BEGIN → call Stripe (money leaves) → crash before COMMIT → our rollback erases OUR event only → replay calls Stripe again → without a key, a 2nd refund. One transaction can't replace the key; it also holds a DB connection open during a slow network call. Review 12-10: right that Stripe's DB is separate and a rollback can't reach it; missed the end of the story (replay calls Stripe AGAIN → 2nd refund) and said the fix is moving both outside the transaction. Moving them doesn't close the gap; only the key does. `⚠️12-08 ⚠️12-09 ⚠️12-10`
+- **Repeat keeps the same message id** — thought a resend gets a new id; it's the SAME outbox row re-read (still unsent), so the same message id → the receiver can recognise it. Only the receiver's own row id is new. Review 12-10: knew it's sent twice and that a key lets the provider recognise it; the SAME-id part wasn't asked directly, so it stays due. `❌12-09`
+- **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease). Review 12-10: explained what the rule protects (no two "step 3" rows), not what it doesn't (both workers already did the step) or when a lock is better (frequent clashes, expensive steps). `⚠️12-07 ✅12-07 ✅12-07 ⚠️12-10`
 
-
-- **Our transaction can't undo the outside world** — a DB rollback undoes our rows, never a refund Stripe already made; that's why the gap between "Stripe refunded" and "our event saved" exists at all, and why only an idempotency key (not a transaction) makes the repeat safe. (Rephrased 12-08: ask about this core idea, not about the fake's internals.) Scenario: BEGIN → call Stripe (money leaves) → crash before COMMIT → our rollback erases OUR event only → replay calls Stripe again → without a key, a 2nd refund. One transaction can't replace the key; it also holds a DB connection open during a slow network call. `⚠️12-08 ⚠️12-09`
-
-
-- **Repeat keeps the same message id** — thought a resend gets a new id; it's the SAME outbox row re-read (still unsent), so the same message id → the receiver can recognise it. Only the receiver's own row id is new. `❌12-09`
-- **Mark-first trade-off** — "depends on the requirement" needs the examples: lost marketing/notice = fine (at-most-once ok); lost password reset or legal receipt = not fine (at-least-once). `⚠️12-09`
+**L1 (due 2026-12-11)**
+- **Mark-first trade-off** — "depends on the requirement" needs the examples: lost marketing/notice = fine (at-most-once ok); lost password reset or legal receipt = not fine (at-least-once). `⚠️12-09 ✅12-10`
 
 **L1 (due 2026-12-10)**
 - **Head-of-line blocking** — "failed rows are retried every pass" is true, but the pass STOPS at the first failure: the other 49 aren't tried; one bad email blocks the queue forever. `⚠️12-09 ✅12-09`
@@ -219,16 +225,17 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 **L2 (due 2026-12-11)**
 - **Position vs name matching** — a name lookup asks "is there a `send_email` row?" → YES for every call (it never says which one), so all 3 calls skip. A position counter moves one row per call, so call 3 finds no row and sends. `❌12-07 ⚠️12-07 ✅12-07 ✅12-08`
 
+**L2 (due 2026-12-13)**
+- **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email`, the diary has `send_morning_email` → ErrNonDeterminism, run stops (nothing is sent). Fix: read the clock inside a Step (replay hands back the saved Friday automatically; agent code never needs an "am I replaying?" branch). Same with a Go map loop (random order): replay carol→alice→bob gives Carol Alice's saved result (no email), Alice Bob's, and Bob gets a 2nd email; the name check can't see it. Fix: sorted list. Random numbers too: save the roll as its own Step **whatever it says**, not only when it triggers the branch. `⚠️12-07 ⚠️12-07 ✅12-07 ✅12-10`
+
 **L1 (due 2026-12-09)**
 - **Same key, different request** — returning the old run hides the shop's bug (order 124 silently never refunded). Fix is in the ENGINE too, not only "the shop should send unique keys": store what the key was used for and refuse a mismatch with a clear error. WHY an error and not a new run: the engine can't know which input is the real intent → never act on a guess. Concurrent same key + different input: winner commits → loser's compare fails → ErrKeyReused. `⚠️12-08 ⚠️12-08 ✅12-08`
 - **`down` vs `down -v`** — `-v` deletes the volume = all data (`up` only starts Postgres; the engine's Migrate then recreates EMPTY tables). To keep data: `down` or `stop`; to test an engine restart, don't touch Docker at all. `⚠️12-06 ⚠️12-07 ✅12-08`
 
 **L1 (due 2026-12-08)**
-- **Non-determinism without a code change** — branching on the clock: at 12:01 the code asks for `send_evening_email`, the diary has `send_morning_email` → ErrNonDeterminism, run stops (nothing is sent). Fix: read the clock inside a Step (replay hands back the saved Friday automatically; agent code never needs an "am I replaying?" branch). Same with a Go map loop (random order): replay carol→alice→bob gives Carol Alice's saved result (no email), Alice Bob's, and Bob gets a 2nd email; the name check can't see it. Fix: sorted list. `⚠️12-07 ⚠️12-07 ✅12-07`
 - **What the loser does after ErrConflict** — deletes nothing (append-only; its save never landed): throws away its in-memory result, stops, reloads and follows the winner. Never re-saves as #4. The error can't undo its REAL-WORLD action (its Stripe refund). `⚠️12-07 ⚠️12-07 ✅12-07`
 - **Lost reply → duplicate start** — with today's StartRun, 4 attempts = 4 runs = 4 refunds. Fix: idempotency key, and the shop sends the SAME key on every retry of that request. `⚠️12-07 ⚠️12-07 ✅12-07`
 - **Pool vs ping** — creating a pool does not connect; only the ping (or first query) does, so we ping at startup. The pool has a MAX size (pgx: CPU cores, min 4 → 8 here); extra requests wait in line. `⚠️12-06 ⚠️12-07 ✅12-07`
-- **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease). `⚠️12-07 ✅12-07 ✅12-07`
 - **DB down mid-run** — not saved = didn't happen: the unsaved step re-runs on replay. Fine for an LLM call, dangerous for side effects (Stripe). `⚠️12-06 ✅12-06 ✅12-07`
 - **Failed step saves nothing** — on error Step writes no event (it does NOT save the error); the next execution retries the step. `⚠️12-07 ✅12-07`
 - **Leaked transaction ≠ crash** — no crash = connection stays open, Postgres frees nothing; leaks drain the pool until the engine freezes. `defer tx.Rollback` prevents it. `❌12-07 ✅12-07`
