@@ -59,7 +59,7 @@ one takes over.
   3. What the loser of an optimistic clash has already done ✅ (the LLM call and the refund call),
      and that locking first avoids the wasted work.
 
-### 3.2 Claim a run
+### 3.2 Claim a run — `4b9a0c8`
 
 - **Claude built:** a `claimed_by` column on `runs` (migration 005) and `ClaimRun`: one SQL
   statement finds the oldest free run, locks it, writes the worker's name and returns it. Not
