@@ -255,7 +255,7 @@ to make them impossible.
   3. Removing the pause after delivery ✅: kills would almost never land between delivery and
      marking, duplicates would drop to ~0, and the test would stop testing the sensitive part.
 
-### 2.8 Chaos test v2 — `(see commit for 2.8)`
+### 2.8 Chaos test v2 — `7d57f8c`
 
 - **Before the code, my questions:**
   - "Does this test check that emails are sent or not?" → before 2.8, no: it stopped when the runs
