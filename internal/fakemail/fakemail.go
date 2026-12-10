@@ -15,7 +15,10 @@ type Mailbox struct{ pool *pgxpool.Pool }
 
 // New connects the fake to its own table, creating it on first use.
 func New(ctx context.Context, pool *pgxpool.Pool) (*Mailbox, error) {
-	_, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS fake_mailbox (
+	// Same lock number as db.Migrate: several workers starting together on an
+	// empty database must not create the table at the same moment.
+	_, err := pool.Exec(ctx, `SELECT pg_advisory_xact_lock(727001);
+	CREATE TABLE IF NOT EXISTS fake_mailbox (
 		id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 		message_id  BIGINT NOT NULL,  -- our outbox row id; NOT unique: repeats are kept
 		payload     JSONB  NOT NULL,

@@ -28,10 +28,8 @@ Stripe and the mail provider are local fakes with their own Postgres tables; no 
 
 ```sh
 docker compose up -d              # Postgres on localhost:5432 (db/user/password: engine)
-go test -p 1 ./... -count=1       # the test suite (needs Postgres running)
+go test ./... -count=1            # the test suite (needs Postgres running)
 ```
-
-`-p 1` runs the test packages one at a time: on a fresh database they would otherwise race to create the tables.
 
 Watch a crash and recovery (two terminals):
 

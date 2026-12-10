@@ -1,0 +1,92 @@
+# Stage 3 — Multiple workers (record)
+
+Raw material for the final case study. Started 2026-12-10. Written from both sides: what Claude
+built and explained, and what I (Shayan) asked, got wrong, pushed back on and worked out myself.
+
+## Goal
+
+Only one worker may run today. Start two and both see the same list of unfinished runs, both
+pick run 1, both pay for the LLM call and both call Stripe. The idempotency key stops the money
+moving twice, but the work is done twice, so a second worker adds cost and no speed. Stage 3:
+several workers share the runs, each run belongs to one worker, and when a worker dies another
+one takes over.
+
+## How the stage started
+
+- **Plan:** Claude listed 9 chunks (3.1–3.9): migration lock, claim a run, leases, worker uses
+  claims, heartbeats, stop when the lease is lost, fencing tokens, safe senders, chaos with 3
+  workers. I went ahead with it; fencing tokens (3.7) made no sense to me yet, so we agreed to
+  explain them when we get there.
+- **Warm-up:** skipped, I had just finished the 6-question stage 2 review.
+
+## Chunk by chunk
+
+### 3.1 Migration lock
+
+- **Claude built:** `Migrate` takes one connection, asks Postgres for an advisory lock (number
+  727001, a constant in the code), checks and applies the files, unlocks. The two fake services
+  create their own tables at startup, so they take the same lock.
+- **What I asked:**
+  - For the old race again, from the winner's and the loser's point of view.
+  - "So the losers get errors and then they don't restart?" → right, the process ends and
+    nothing in our setup starts it again.
+  - "How does it wait? How do we lock?" → Postgres simply doesn't answer the query yet; the
+    connection sleeps in a queue, there's no asking in a loop.
+  - "Is the lock inside the DB, so all connections wait?" (worked out myself) ✅. Correction: we
+    don't *generate* the number, it's a constant; different numbers would be different locks.
+  - "A holds 727 and B does something in the DB: is B stopped?" → only if B asks for 727 too.
+  - "And if both add a table, column or row at once?" → only when the changes clash (same row,
+    same unique key, same table); then B waits for A's whole transaction.
+  - "I thought one worker was responsible for all migrations?" → no, every worker calls
+    `Migrate` at every start; the first to get the lock finds work, the others find none.
+- **New to me:** advisory locks, and how they differ from the automatic row/table locks; a lock
+  belongs to a connection; the fakes create their own tables because they play other companies.
+- **Tested / demoed:**
+  - Five workers migrate an empty area at the same moment: 5 started, 4 files, 4 recorded.
+  - Lock removed on purpose: 4 of 5 workers died, 3 times out of 3, already on
+    `CREATE TABLE IF NOT EXISTS` ("if not exists" is itself a check-then-act).
+  - Five real worker programs started together on an empty database: all five came up. The full
+    suite passes there with packages in parallel, so `-p 1` is gone from the README.
+- **Predictions:** 3 of 3 right: all five start; the order is luck; one runs the files, the
+  others check and move on.
+- **Quiz:**
+  1. "Check first, lock only if not done" ⚠️. I saw the stale check and gave a correct fix (lock
+     first, then check). Missed what happens: the lock still makes B wait, then B runs the file
+     again on its old "no" and crashes. Smallest fix: check again after getting the lock.
+  2. Holder killed vs frozen ✅. Killed: the lock is freed, 003 rolls back, B takes over; I worked
+     out myself that 001 and 002 are safe because they had already committed. Frozen: B and C
+     wait, with no idea how long.
+  3. What the loser of an optimistic clash has already done ✅ (the LLM call and the refund call),
+     and that locking first avoids the wasted work.
+
+## Cases covered so far
+
+- Several processes starting at the same time on a database that needs migrating.
+- A worker crashing in the middle of a migration while others wait.
+
+## Cases still open
+
+- A worker that **freezes** while holding the migration lock: the others wait with no time limit.
+- **Several workers** still pick the same run: duplicated LLM calls and wasted work.
+- **Two senders** would deliver the same outbox row twice.
+- Everything listed as open at the end of stage 2, except the migration race.
+
+## Weak areas: what I misunderstood → what made it click
+
+- **An advisory lock stops only those who ask for it.** I expected the holder to block everything
+  B does in the database. Clicked with the "in use" sign on a meeting-room door.
+- **A lock doesn't refresh an answer you already have.** (3.1 Q1) If the check came before the
+  wait, it's out of date after the wait.
+
+## Strong areas
+
+- Worked out that the lock lives in the database, not in a connection.
+- Predicted the five-worker test completely, with the right reasons.
+- Saw that committed migration files survive the crash of the worker that ran them.
+
+## Key design decisions
+
+- One lock around the whole of `Migrate`, taken before the check, inside `Migrate` itself so no
+  worker can forget it.
+- A Postgres advisory lock rather than one chosen "migrator" worker: if that one were down,
+  nobody would migrate.

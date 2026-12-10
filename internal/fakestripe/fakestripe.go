@@ -23,7 +23,10 @@ type Stripe struct{ pool *pgxpool.Pool }
 
 // New connects the fake to its own table, creating it on first use.
 func New(ctx context.Context, pool *pgxpool.Pool) (*Stripe, error) {
-	_, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS fake_stripe_refunds (
+	// Same lock number as db.Migrate: several workers starting together on an
+	// empty database must not create the table at the same moment.
+	_, err := pool.Exec(ctx, `SELECT pg_advisory_xact_lock(727001);
+	CREATE TABLE IF NOT EXISTS fake_stripe_refunds (
 		id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 		idempotency_key TEXT   NOT NULL UNIQUE,
 		order_id        BIGINT NOT NULL,

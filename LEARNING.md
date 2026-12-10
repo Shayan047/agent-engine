@@ -1,9 +1,9 @@
 # LEARNING.md
 
 ## Where we are
-- Stage: 2 — Safe tool calls: **done** (reviewed 2026-12-10)
-- Last: end-of-stage 2 review — 3 of 6 fully correct, 3 partly
-- Next: list the stage 3 chunks (multiple workers: leases, heartbeats) and wait for OK. Stage 3 todo: lock around Migrate (parallel test packages raced on 002, 003, 004)
+- Stage: 3 — Multiple workers (leases, heartbeats). Chunks: 3.1 migration lock · 3.2 claim a run · 3.3 leases · 3.4 worker uses claims · 3.5 heartbeats · 3.6 stop when the lease is lost · 3.7 fencing tokens (explain from zero) · 3.8 safe senders · 3.9 chaos with 3 workers
+- Last: 3.1 migration lock (done 2026-12-10)
+- Next: 3.2 claim a run (`FOR UPDATE SKIP LOCKED`)
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -102,7 +102,7 @@
 - **JSONB equality** — Postgres compares JSONB by content: key order and spacing don't matter (`{"a":1,"b":2}` = `{"b":2,"a":1}`). A retry must resend the same DATA; a changing field in the input (e.g. `sent_at`) makes every retry a mismatch
 - **Same key, different input, at the same instant** — first insert holds the key, the other waits; winner commits → loser's INSERT does nothing → its compare fails → `ErrKeyReused`. Winner crashes → loser's insert goes through and it gets the run. Winner = first to insert AND survive to commit
 - **Three levels of functions** — Execute (engine: manages one execution) → agent code (developer: the recipe, which steps in which order) → Step (engine: skip or do, then save) → work (developer: the real Stripe/LLM call). The developer never calls Stripe directly; Step decides whether work runs
-- **Migrate race in tests** — `go test ./...` runs each package as its own process, all calling Migrate at once: the one that checked in the gap got "already exists". Same check-then-act race; harmless (all-or-nothing, re-run passes), fix in stage 3 with a lock around Migrate
+- **Migrate race in tests** — `go test ./...` runs each package as its own process, all calling Migrate at once: the one that checked in the gap got "already exists". Same check-then-act race; harmless (all-or-nothing, re-run passes), fixed in 3.1 with a lock around Migrate
 - **Step key** — Step builds `run<id>-step<position>` right before calling work live and passes it as work's 2nd argument; work (agent developer's code) sends it to Stripe (2.4). Built ONLY from what every execution agrees on: no time, no random, so a re-execution after a crash (any worker) sends the SAME key and Stripe recognises the repeat. The run id is in it because every run has a "step 2" — `internal/engine → Step`
 - **2.1 vs 2.2 keys** — 2.1: shop makes the key, our engine checks it. 2.2: our engine makes the key, Stripe checks it (we are the client now). 2.2's "retries" are mostly re-executions (crash → replay, stale worker), not network retries
 - **Position, not name, in the key** — a loop of 3 `send_email` calls by name would all get `run42-send_email` → the provider treats emails 2 and 3 as repeats of #1 → customers 2 and 3 get nothing. Position gives each call its own key
@@ -144,7 +144,19 @@
 - **`sync.WaitGroup`** — makes the test wait until all goroutines finished, like `await Promise.all` but carries no results (each goroutine writes its own slot `ids[i]`)
 - **Who decides "same request"?** — only the shop: it makes the key once per intended action and resends it on retries. Comparing `input` isn't enough (two real refunds on one order look identical). Engine compares the key text exactly
 
+### Stage 3 — Multiple workers
+- **Advisory lock** — a Postgres lock on a number WE choose (727001), not on a table or row. One connection holds it at a time; others asking for the SAME number wait (the query simply doesn't return yet). The number is a constant in the code: generated numbers = different locks = nobody waits — `internal/db/migrate.go → Migrate`
+- **An advisory lock stops only those who ask** — like an "in use" sign on a door: B can still read, insert or change tables if it never asks for 727001. It works because every worker runs the same `Migrate`, which asks first
+- **Automatic locks** — Postgres itself locks the row or table you change until your COMMIT/ROLLBACK. B waits only if the changes CLASH: same row, same unique key, same table name, or a change to a table's structure. Different rows → no waiting
+- **After the wait** — A committed → B continues and sees A's change (fine for an update, an error for "create it twice"); A rolled back or crashed → as if A never existed, B succeeds
+- **Lock, THEN check** — a lock can't refresh an answer you already have: check before the wait → stale after it → B runs the migration again and crashes. Either lock first, or check again after getting the lock
+- **`IF NOT EXISTS` races too** — two sessions running `CREATE TABLE IF NOT EXISTS` together: one gets an error. Seen with the lock removed (4 of 5 workers died)
+- **Holder killed vs frozen** — killed: the connection closes, Postgres frees the lock, the half-done file rolls back, earlier files stay (each has its own commit), the next worker continues from there. Frozen but connected: the lock is never freed, the others wait with no time limit
+- **Every worker migrates** — each one calls `Migrate` at every start; whoever gets the lock first finds work, the rest find none. The fakes create their own tables (they play other companies) and take the same lock
+
 ## Why we chose this
+- **Advisory lock around Migrate instead of one chosen "migrator" worker** — any worker may start first or be down; if the chosen one is down, nobody creates the tables. Letting all try, one at a time, always works.
+- **Lock before the check instead of only when there's work to do** — checking first saves a lock at startup, but its "not done" can be out of date after the wait; we start rarely, so the lock costs nothing.
 - **pgx instead of `database/sql` + `lib/pq`** — lib/pq is in maintenance mode; pgx is the actively maintained, Postgres-specific driver with a built-in pool. With lib/pq we'd get fewer fixes and no native pool.
 - **Ping at startup instead of finding out on the first query** — a dead DB should stop the engine immediately. Without the ping, the engine looks healthy, calls the LLM, then crashes on the save: wasted call, confusing error far from the cause.
 - **Append-only event rows instead of one `current_step` column we update** — replay needs each finished step's saved result (LLM's "approve", Stripe refund id), not just "we're at step 3". With an updated column, after a crash there are no saved answers to replay with, and no history to debug.
@@ -185,6 +197,7 @@
 - **Docker Postgres for tests instead of mocks** — the engine's correctness depends on real Postgres behavior (transactions, constraints); a mock would hide exactly the bugs we care about.
 
 ## Code to know
+- `internal/db/migrate.go → Migrate` — takes ONE connection, locks 727001, checks and applies the files on it, unlocks (the lock belongs to the connection).
 - `internal/db/db.go → Connect` — makes the (empty) pool, pings to prove Postgres is reachable, closes the pool and returns an error if not.
 - `internal/db/migrate.go → applyOne` — runs one SQL file and writes "done" in the same transaction: both happen or neither.
 - `internal/store/runs.go → StartRun` — opens a tx from the pool, inserts the run, passes `tx` to AppendEvent for event #1, commits both together.
@@ -209,12 +222,13 @@ Spaced repetition: each spot has a level and a due date. Correct when due → le
 Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L5 monthly (mastered, still asked). Never removed.
 
 **L0 (ask at the next quiz)**
+- **A lock doesn't refresh an old check** — "check first, lock only if not done": B checks ("no"), waits for A's lock, then acts on the old "no" and runs the migration again → error. They don't run at the same time; B runs second, on stale info. Fix: check (again) AFTER getting the lock. `⚠️12-10`
 - **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. A temporary error: Step saves nothing and returns it → **Execute** sees it and does nothing (FinishRun is NOT called at all) → next RunWorker pass (~1s) → Resume → Step redoes it. Finding run 42 = **RunWorker** (via ListRunning). Skipping the refund = **Step**, NOT the agent code (the agent code only lists the steps). Step keys: **Step BUILDS** the key, the **work function** (agent developer's code) SENDS it to Stripe — same split: Step decides, work acts. Outbox: `store.EnqueueOutbox` WRITES the row; `engine.Enqueue` OWNS the transaction (begins AND commits: "whoever opens it commits it"); Step isn't involved — Enqueue is a sibling kind of step. Review 12-10: 4 of 5 right; said Execute *notices* the unfinished run → that's **RunWorker** (it finds; Execute is handed the id). `⚠️12-07 ⚠️12-07 ⚠️12-08 ⚠️12-08 ⚠️12-08 ❌12-08 ⚠️12-09 ⚠️12-10`
 - **Our transaction can't undo the outside world** — a DB rollback undoes our rows, never a refund Stripe already made; that's why the gap between "Stripe refunded" and "our event saved" exists at all, and why only an idempotency key (not a transaction) makes the repeat safe. (Rephrased 12-08: ask about this core idea, not about the fake's internals.) Scenario: BEGIN → call Stripe (money leaves) → crash before COMMIT → our rollback erases OUR event only → replay calls Stripe again → without a key, a 2nd refund. One transaction can't replace the key; it also holds a DB connection open during a slow network call. Review 12-10: right that Stripe's DB is separate and a rollback can't reach it; missed the end of the story (replay calls Stripe AGAIN → 2nd refund) and said the fix is moving both outside the transaction. Moving them doesn't close the gap; only the key does. `⚠️12-08 ⚠️12-09 ⚠️12-10`
 - **Repeat keeps the same message id** — thought a resend gets a new id; it's the SAME outbox row re-read (still unsent), so the same message id → the receiver can recognise it. Only the receiver's own row id is new. Review 12-10: knew it's sent twice and that a key lets the provider recognise it; the SAME-id part wasn't asked directly, so it stays due. `❌12-09`
-- **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease). Review 12-10: explained what the rule protects (no two "step 3" rows), not what it doesn't (both workers already did the step) or when a lock is better (frequent clashes, expensive steps). `⚠️12-07 ✅12-07 ✅12-07 ⚠️12-10`
 
 **L1 (due 2026-12-11)**
+- **Cost of optimistic concurrency** — the real waste isn't DB connections, it's the step itself: losers already called the LLM / Stripe before their save was refused. Frequent clashes → lock first (lease). Review 12-10: explained what the rule protects (no two "step 3" rows), not what it doesn't (both workers already did the step) or when a lock is better (frequent clashes, expensive steps). `⚠️12-07 ✅12-07 ✅12-07 ⚠️12-10 ✅12-10`
 - **Mark-first trade-off** — "depends on the requirement" needs the examples: lost marketing/notice = fine (at-most-once ok); lost password reset or legal receipt = not fine (at-least-once). `⚠️12-09 ✅12-10`
 
 **L1 (due 2026-12-10)**
