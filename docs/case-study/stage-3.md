@@ -120,6 +120,51 @@ one takes over.
   3. Transaction around the Stripe call, crash before commit ✅ (this time to the end): the next
      worker calls Stripe again; no key → 2 refunds, key → 1.
 
+### 3.4 Worker uses claims — `137b948`
+
+- **Claude built:** the worker loop claims one run, executes it and releases it, then claims
+  the next at once; with nothing to claim it waits 1 s. `ReleaseRun` ends the lease, but only if
+  the run is still this worker's. After a temporary error the release keeps the run out for one
+  poll interval. Workers are named `host-pid`; the lease length comes from `LEASE` (30 s).
+- **What I asked:**
+  - "I'm confused what we did in this chunk" → explained again in a few lines: before, every
+    worker listed all running runs and did them all; now each worker reserves one first.
+  - Why every email arrived twice in the demo → each worker program has its own email sender,
+    and the senders don't claim yet; both see the email as unsent and both deliver it (3.8).
+  - "How can a worker do 2 jobs at once?" → `go RunSender(...)` starts the sender as a
+    goroutine, then `RunWorker` runs in the foreground; the outbox table is their only link.
+  - "Are they working simultaneously, or is it concurrency? Does one only work when the other
+    sleeps?" → both: Go runs goroutines on all cores, but here both mostly wait for the database
+    or a timer, which costs no CPU. Unlike asyncio, neither has to wait for the other to sleep.
+- **New to me:** a release that only the current owner can make; starvation (one broken run
+  grabbed again and again); concurrency vs parallelism.
+- **Tested / demoed:**
+  - Test: two workers, 6 runs → split 3 and 3, every run's work done exactly once.
+  - Test: A's lease expires, B takes the run, A's late release must not let C in.
+  - Broken on purpose: release without the "still mine" check → C claimed B's run (test fails).
+    Claim ignoring existing claims → all 6 runs done twice (test fails).
+  - Chaos test with the new loop: 10 kills, 10 runs, Stripe called 12 times, money moved 10
+    times, emails queued 10, delivered 12.
+  - My demo, two worker terminals, 4 runs: they alternated between the two workers and all four
+    were done in about 12 s. Run 5 finished before my Ctrl+C landed. Every one of the 5 emails
+    was delivered twice (two senders).
+  - Slower rerun (25 s lease, 5 s steps), Ctrl+C during "calling Stripe": the other worker
+    took over only when the lease ran out, and redid only Stripe and the email. "Decide" came
+    from the diary.
+- **Predictions:** 2 runs each in about half the time ✅. Takeover "1 s after the crash" ❌: it
+  comes when the lease expires; I corrected it myself after the slow rerun. Redoes only the
+  steps after decide ✅. After the release, I guessed `claimed_by` = B and the lease empty ⚠️:
+  the name stays, the lease is set to the release time.
+- **Quiz:**
+  1. Pause after an error vs `ORDER BY random()` ✅: random can still pick the broken run by luck
+     and loses oldest-first; the pause keeps the order and keeps the broken run out.
+  2. Release fails because Postgres restarts ✅: not stuck, it's like a crash; the lease expires
+     and another worker takes over.
+  3. Review, SKIP LOCKED vs plain FOR UPDATE ⚠️. (a) ✅ D gets nothing at once and asks again in
+     1 s. (b) right that D waits, wrong that it then takes the claimed run a second time:
+     Postgres re-checks the row after the wait and D moves on. Claude checked it on our
+     Postgres: D waited about 1.5 s and got run 2, never run 1.
+
 ## Cases covered so far
 
 - Several workers claiming at the same instant: every run goes to exactly one of them.
@@ -127,14 +172,18 @@ one takes over.
 - A crashed worker's run: freed when its lease expires, then taken over by exactly one worker.
 - Several processes starting at the same time on a database that needs migrating.
 - A worker crashing in the middle of a migration while others wait.
+- Several worker programs sharing the runs: each run is executed by one worker.
+- A slow worker's late release can't free a run that another worker now owns.
+- A broken run doesn't starve the others: it's kept out for a moment after each failure.
+- A release that fails (database down) heals itself when the lease expires.
 
 ## Cases still open
 
 - A worker that **freezes** while holding the migration lock: the others wait with no time limit.
 - A worker that is **slow, not dead**: its lease expires mid-step and another worker repeats the step.
 - A worker that **wakes up** after its lease was taken keeps working on the run.
-- The worker loop doesn't claim yet, so **several workers** still pick the same run: duplicated LLM calls and wasted work.
-- **Two senders** would deliver the same outbox row twice.
+- **Two senders** deliver the same outbox row twice: seen in the 3.4 demo, every email arrived twice.
+- A run **longer than its lease** (30 s by default) is taken over while still being worked on.
 - Everything listed as open at the end of stage 2, except the migration race.
 
 ## Weak areas: what I misunderstood → what made it click
@@ -153,8 +202,18 @@ one takes over.
 - **Lease length.** I judged a 5 s lease as if heartbeats already existed. Without them, a
   short lease means taking over runs that are still being worked on. (3.3 Q1)
 
+- **Plain FOR UPDATE after the wait.** I thought D would wait for A's row and then take it again
+  on its old view. Postgres re-checks the row it waited for, because the check and the lock are
+  one statement. That's the opposite of the migration check, which was a separate earlier step
+  and went stale. (3.4 Q3)
+- **When the takeover happens.** I first said 1 s after the crash; it's when the lease runs out.
+  Clicked when I watched the slow demo with a 25 s lease.
+
 ## Strong areas
 
+- 3.4: saw that a failed release is just like a crash (the lease handles it), and argued why
+  random order is a weak fix for starvation (still luck, and loses oldest-first).
+- 3.4: SKIP LOCKED, a weak spot since 3.2, answered right this time.
 - 3.3: predicted the takeover test completely, and told the "transaction around Stripe" story to
   the end this time (a stage 2 weak spot).
 - Explained by myself why the lock alone isn't enough and the column is needed (3.2).
@@ -169,6 +228,9 @@ one takes over.
   whole run.
 - Find and mark in one statement; skip locked rows instead of queueing behind them.
 - A worker claims only runs of agents it has code for.
+- Release by ending the lease (the name stays), and only if the run is still ours.
+- After a temporary error, keep the run out for one poll interval instead of retrying it at
+  once, so a broken run can't starve the others.
 - Claims expire (leases) instead of waiting for their owner to give them back; the expiry uses
   the database clock, never the workers' clocks.
 - One lock around the whole of `Migrate`, taken before the check, inside `Migrate` itself so no
