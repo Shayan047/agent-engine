@@ -2,8 +2,16 @@
 
 ## Where we are
 - Stage: 3 — Multiple workers (leases, heartbeats). Chunks: 3.1 migration lock · 3.2 claim a run · 3.3 leases · 3.4 worker uses claims · 3.5 heartbeats · 3.6 stop when the lease is lost · 3.7 fencing tokens (explain from zero) · 3.8 safe senders · 3.9 chaos with 3 workers
-- Last: 3.2 claim a run (done 2026-12-10); ClaimRun exists but the worker loop doesn't use it yet (3.4)
-- Next: 3.3 leases (a claim gets an expiry time)
+- Last: 3.3 leases: built, tests pass, reviewed, predictions 3/3 right (2026-12-10). **Quiz NOT answered yet; code NOT committed yet** (commit after grading, as always)
+- Next: 3.4 worker uses claims
+
+### ⏸ Next session starts here (delete this block after grading)
+Shayan stopped right before the 3.3 quiz. **This quiz IS the warm-up: ask it first, no other warm-up questions.** Remind him in 2 lines what a lease is (a claim with an expiry; `ClaimRun` takes free or expired runs; nothing calls it yet), then ask:
+1. **Choose and defend.** Lease length: one teammate wants 5 seconds, another 10 minutes. The LLM step can take up to 40 seconds, no heartbeats yet. What goes wrong with each?
+2. **What if.** Lease 30s; A's LLM step takes 40s; A is alive the whole time; no heartbeats. What does B do after second 30 and what does it find in the diary? What happens when A saves at second 40? What happens when B saves its own LLM step later?
+3. **Review (our transaction can't undo the outside world, L0).** Refund step = open transaction → call Stripe → save the step → commit. Crash after Stripe answered, before the commit. Tell the story to the end, including the next worker. How many refunds without an idempotency key, how many with one?
+
+Still to do after grading: LEARNING.md topics + why + code to know for 3.3, the 3.3 entry in `docs/case-study/stage-3.md`, then commit. Facts for the case study: he asked "dead from slow will be fixed with the heartbeat, right?" (mostly: not for a frozen worker); test = A claims 1 run for 1s and crashes, B asks at once → nothing, after expiry 5 workers ask → 1 gets it; with the expiry check removed → 0 get it (test fails); he explained himself why not all five get it (the row lock makes them take turns, and the lease is renewed inside it).
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**

@@ -41,7 +41,7 @@ func TestClaimRunManyWorkers(t *testing.T) {
 			defer wg.Done()
 			<-start
 			for {
-				run, ok, err := ClaimRun(ctx, pool, fmt.Sprintf("worker-%d", w+1), []string{agent})
+				run, ok, err := ClaimRun(ctx, pool, fmt.Sprintf("worker-%d", w+1), []string{agent}, time.Minute)
 				if err != nil {
 					t.Errorf("worker %d: %v", w+1, err)
 				}
@@ -89,11 +89,64 @@ func TestClaimRunSkipsLockedRow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	run, ok, err := ClaimRun(ctx, pool, "worker-b", []string{agent})
+	run, ok, err := ClaimRun(ctx, pool, "worker-b", []string{agent}, time.Minute)
 	if err != nil || !ok {
 		t.Fatalf("worker B got nothing: ok=%v err=%v", ok, err)
 	}
 	if run.ID != ids[1] {
 		t.Errorf("worker B claimed run %d, want the second run %d", run.ID, ids[1])
+	}
+}
+
+// Worker A claims a run and "crashes": it never comes back. While its lease
+// lasts nobody gets the run; once it expires, five workers want it at the same
+// moment and exactly one takes over.
+func TestExpiredLeaseIsTakenOver(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	agent, ids := newRuns(t, ctx, pool, 1)
+
+	const lease = time.Second
+	if _, ok, err := ClaimRun(ctx, pool, "worker-a", []string{agent}, lease); err != nil || !ok {
+		t.Fatalf("worker A got nothing: ok=%v err=%v", ok, err)
+	}
+	t.Logf("worker A claimed run %d for %s, then crashed", ids[0], lease)
+
+	// Too early: the lease still protects A (it might be alive).
+	if _, ok, err := ClaimRun(ctx, pool, "worker-b", []string{agent}, lease); err != nil || ok {
+		t.Fatalf("worker B claimed a run that is still leased: ok=%v err=%v", ok, err)
+	}
+	t.Log("right away:         worker B asks → nothing to claim")
+
+	time.Sleep(lease + 200*time.Millisecond)
+
+	got := make([]bool, 5)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range got {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, ok, err := ClaimRun(ctx, pool, fmt.Sprintf("worker-%d", w+1), []string{agent}, time.Minute)
+			if err != nil {
+				t.Errorf("worker %d: %v", w+1, err)
+			}
+			got[w] = ok
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	winners := 0
+	for _, ok := range got {
+		if ok {
+			winners++
+		}
+	}
+	t.Logf("after the lease:    5 workers ask → %d got it", winners)
+	if winners != 1 {
+		t.Errorf("%d workers took over the run, want exactly 1", winners)
 	}
 }

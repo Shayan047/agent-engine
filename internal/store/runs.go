@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -32,28 +33,35 @@ func ListRunning(ctx context.Context, pool *pgxpool.Pool) ([]RunRef, error) {
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[RunRef])
 }
 
-// ClaimRun marks the oldest free run as worker's own and returns it. ok is
-// false when there is nothing to claim.
+// ClaimRun marks the oldest free run as worker's own for the length of lease,
+// and returns it. ok is false when there is nothing to claim.
+//
+// A run is free if nobody claimed it, or if the claim's lease has expired.
+// Nobody has to notice that a worker died: its lease simply runs out. (A
+// worker that is only SLOW looks the same from here: see heartbeats, 3.5.)
 //
 // Only runs of the given agents are considered: claiming a run whose code
 // this worker doesn't have would keep it from the workers that do.
 //
 // Finding and marking are ONE statement. Two statements ("find a free run",
 // then "mark it") would let two workers find the same run before either marks it.
-func ClaimRun(ctx context.Context, pool *pgxpool.Pool, worker string, agents []string) (run RunRef, ok bool, err error) {
+func ClaimRun(ctx context.Context, pool *pgxpool.Pool, worker string, agents []string, lease time.Duration) (run RunRef, ok bool, err error) {
 	// FOR UPDATE:  lock the row while picking it, so nobody else can pick it.
 	// SKIP LOCKED: a row someone else is claiming right now is passed over,
 	//              instead of waiting in line while other runs sit free.
-	// The lock ends with this statement; claimed_by is what keeps later
-	// workers away, because they search for "claimed_by IS NULL".
+	// The lock ends with this statement; claimed_by + lease_expires_at are
+	// what keep later workers away.
+	// now() is Postgres's clock, for setting AND checking the expiry. Workers'
+	// own clocks can disagree; with one clock there is nothing to disagree about.
 	err = pool.QueryRow(ctx,
-		`UPDATE runs SET claimed_by = $1
+		`UPDATE runs SET claimed_by = $1, lease_expires_at = now() + $3::interval
 		  WHERE id = (SELECT id FROM runs
-		               WHERE status = 'running' AND claimed_by IS NULL AND agent = ANY($2)
+		               WHERE status = 'running' AND agent = ANY($2)
+		                 AND (claimed_by IS NULL OR lease_expires_at < now())
 		               ORDER BY id LIMIT 1
 		               FOR UPDATE SKIP LOCKED)
 		 RETURNING id, agent`,
-		worker, agents).Scan(&run.ID, &run.Agent)
+		worker, agents, lease).Scan(&run.ID, &run.Agent)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RunRef{}, false, nil // every run is finished, claimed or locked
 	}
