@@ -164,6 +164,40 @@ one takes over.
      1 s. (b) right that D waits, wrong that it then takes the claimed run a second time:
      Postgres re-checks the row after the wait and D moves on. Claude checked it on our
      Postgres: D waited about 1.5 s and got run 2, never run 1.
+- **Follow-up I asked:** "Is it a re-check, or just a check that happens after the row was
+  freed?" → a real second check: the first one picked run 1 (that's why D waited), the second
+  one, after the wait, looks at the new version of the row.
+
+### 3.5 Heartbeats — `c579a77`
+
+- **Claude built:** `ExtendLease` (pushes the lease forward, only if the run is still ours) and a
+  heartbeat goroutine per run that calls it every Lease/3. The worker starts it before
+  `Execute`, stops it afterwards, waits until it has really ended, then releases.
+- **What I asked:**
+  - "Does the heartbeat work the same way as one worker doing two jobs?" → yes, the same `go`
+    idea, but it lives for one run, while the email sender lives as long as the program.
+  - "How does the heartbeat know A crashed? How is it all connected? Draw me a visual." → it
+    doesn't know: it lives inside A and dies with it, so the beats just stop and the lease runs
+    out. A and B never talk; the only link is the `runs` row. Claude drew the three lanes of
+    one worker program above the `runs` row.
+  - "What do you mean by really ended?" → `stop` is only a signal; a beat already on its way to
+    Postgres could land after the release and lock the run for 30 s more. The first table didn't
+    help me; told as a story ("the last message to arrive wins") it clicked.
+- **New to me:** `time.Ticker`; stopping one goroutine with its own child ctx; a channel closed
+  as a "finished" signal.
+- **Tested / demoed:**
+  - One step of 1 s with a 300 ms lease, two workers: only worker A ever ran the step.
+  - Heartbeat turned off on purpose: B took over and the step ran twice (test fails).
+  - The owner's heartbeat returns true, another worker's returns false and changes nothing.
+- **Predictions:** 3 of 3 right: only the first claimer runs it; about 10 beats; one failed
+  beat doesn't lose the run unless Postgres stays slow for a whole lease.
+- **Quiz:**
+  1. Extend the lease after each step instead of a heartbeat ✅: a 40 s Stripe call outlives a
+     30 s lease; a longer lease makes takeover after a crash slow again.
+  2. Stripe call hangs forever, heartbeats keep going ✅: run stuck forever, nobody takes over; a
+     heartbeat proves the worker is alive, not that the work moves.
+  3. Review, hold the row lock for the whole run ✅ (a 3.2 weak spot): a busy connection per
+     run, and steps can't be committed, so a crash leaves an empty diary.
 
 ## Cases covered so far
 
@@ -176,14 +210,17 @@ one takes over.
 - A slow worker's late release can't free a run that another worker now owns.
 - A broken run doesn't starve the others: it's kept out for a moment after each failure.
 - A release that fails (database down) heals itself when the lease expires.
+- A run longer than its lease: heartbeats keep it with its worker; a crash still frees it
+  within one lease.
 
 ## Cases still open
 
 - A worker that **freezes** while holding the migration lock: the others wait with no time limit.
-- A worker that is **slow, not dead**: its lease expires mid-step and another worker repeats the step.
-- A worker that **wakes up** after its lease was taken keeps working on the run.
+- A worker that is **frozen or cut off** for longer than its lease: its beats stop, another
+  worker takes over, and when it wakes up it carries on working on the run.
+- A call that **hangs forever** (no timeout): the heartbeats keep the run's lease alive and
+  nobody ever takes it over.
 - **Two senders** deliver the same outbox row twice: seen in the 3.4 demo, every email arrived twice.
-- A run **longer than its lease** (30 s by default) is taken over while still being worked on.
 - Everything listed as open at the end of stage 2, except the migration race.
 
 ## Weak areas: what I misunderstood → what made it click
@@ -211,6 +248,8 @@ one takes over.
 
 ## Strong areas
 
+- 3.5: quiz 3 of 3 and predictions 3 of 3. Saw on my own that a heartbeat can't tell a hung call
+  from progress, and named both costs of holding the row lock (a 3.2 weak spot, now fixed).
 - 3.4: saw that a failed release is just like a crash (the lease handles it), and argued why
   random order is a weak fix for starvation (still luck, and loses oldest-first).
 - 3.4: SKIP LOCKED, a weak spot since 3.2, answered right this time.
@@ -231,6 +270,8 @@ one takes over.
 - Release by ending the lease (the name stays), and only if the run is still ours.
 - After a temporary error, keep the run out for one poll interval instead of retrying it at
   once, so a broken run can't starve the others.
+- Heartbeats from their own goroutine every Lease/3, instead of extending the lease after each
+  step; stop and wait for the heartbeat before releasing.
 - Claims expire (leases) instead of waiting for their owner to give them back; the expiry uses
   the database clock, never the workers' clocks.
 - One lock around the whole of `Migrate`, taken before the check, inside `Migrate` itself so no
