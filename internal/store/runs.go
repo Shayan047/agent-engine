@@ -24,13 +24,24 @@ type RunRef struct {
 	Agent string
 }
 
-// ListRunning returns every unfinished run, oldest first. The worker polls this.
-func ListRunning(ctx context.Context, pool *pgxpool.Pool) ([]RunRef, error) {
-	rows, err := pool.Query(ctx, `SELECT id, agent FROM runs WHERE status = 'running' ORDER BY id`)
+// ReleaseRun ends worker's lease on a run early: the run becomes claimable
+// again after `after` (0 = right away). claimed_by keeps the last worker's
+// name, for anyone looking at the table; whether a run is free is decided by
+// the lease alone.
+//
+// "AND claimed_by = worker": release only a run that is STILL ours. If our
+// lease expired while we were slow and B claimed the run, the row now says B,
+// nothing is updated, and B's claim stays intact. Without the check we would
+// end B's lease and a third worker could grab the run while B works on it.
+func ReleaseRun(ctx context.Context, pool *pgxpool.Pool, runID int64, worker string, after time.Duration) error {
+	_, err := pool.Exec(ctx,
+		`UPDATE runs SET lease_expires_at = now() + $3::interval
+		  WHERE id = $1 AND claimed_by = $2`,
+		runID, worker, after)
 	if err != nil {
-		return nil, fmt.Errorf("store: list running: %w", err)
+		return fmt.Errorf("store: release run %d: %w", runID, err)
 	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[RunRef])
+	return nil
 }
 
 // ClaimRun marks the oldest free run as worker's own for the length of lease,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,7 +41,8 @@ func TestWorkerPicksUpAndRetries(t *testing.T) {
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
-		RunWorker(workerCtx, pool, Registry{agentName: agent}, 20*time.Millisecond, t.Logf)
+		RunWorker(workerCtx, pool, Registry{agentName: agent},
+			WorkerConfig{Name: "worker-test", Lease: 5 * time.Second, PollEvery: 20 * time.Millisecond}, t.Logf)
 		close(done)
 	}()
 
@@ -63,4 +65,72 @@ func TestWorkerPicksUpAndRetries(t *testing.T) {
 	if n := emailAttempts.Load(); n != 3 {
 		t.Fatalf("email attempts = %d, want 3", n)
 	}
+}
+
+// Two workers, six runs, every step slow enough that both are busy at once.
+// Each run must be executed by exactly ONE worker: its work done once.
+func TestTwoWorkersShareRuns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	agentName := fmt.Sprintf("share-test-%d", time.Now().UnixNano())
+
+	var mu sync.Mutex
+	doneBy := map[int64][]string{} // run id → every worker that did its work
+
+	// Each worker gets its own copy of the agent, which records its name.
+	agentFor := func(worker string) AgentFunc {
+		return func(ctx context.Context, r *Run) error {
+			_, err := Step(ctx, r, "decide", func(context.Context, string) (string, error) {
+				mu.Lock()
+				doneBy[r.ID] = append(doneBy[r.ID], worker)
+				mu.Unlock()
+				time.Sleep(100 * time.Millisecond) // a slow LLM call
+				return "approve", nil
+			})
+			return err
+		}
+	}
+
+	var runs []int64
+	for i := range 6 {
+		id, err := store.StartRun(ctx, pool, fmt.Sprintf("%s-%d", agentName, i), agentName, map[string]int{"order_id": i})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs = append(runs, id)
+	}
+
+	workerCtx, stopWorkers := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	for _, name := range []string{"worker-a", "worker-b"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			RunWorker(workerCtx, pool, Registry{agentName: agentFor(name)},
+				WorkerConfig{Name: name, Lease: 5 * time.Second, PollEvery: 20 * time.Millisecond}, t.Logf)
+		}()
+	}
+	for _, id := range runs { // wait until all six are completed
+		for status, _ := store.RunStatus(ctx, pool, id); status != "completed"; status, _ = store.RunStatus(ctx, pool, id) {
+			if ctx.Err() != nil {
+				t.Fatalf("run %d: timed out, status %q", id, status)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	stopWorkers()
+	wg.Wait()
+
+	perWorker := map[string]int{}
+	for _, id := range runs {
+		t.Logf("run %d: work done by %v", id, doneBy[id])
+		if len(doneBy[id]) != 1 {
+			t.Errorf("run %d: work done %d times, want exactly 1", id, len(doneBy[id]))
+		}
+		for _, w := range doneBy[id] {
+			perWorker[w]++
+		}
+	}
+	t.Logf("worker-a did %d runs, worker-b did %d runs", perWorker["worker-a"], perWorker["worker-b"])
 }

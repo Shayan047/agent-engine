@@ -38,11 +38,14 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// LEASE: how long a claimed run stays ours. With no heartbeats yet it must
+	// be longer than a whole run (refund at 2s steps: about 6s).
 	// Settings the chaos test changes (the defaults suit a human watching):
 	// short steps so kills land everywhere, fast polling, and an agent name
 	// of its own so this worker ignores every other run in the database.
 	stepDelay := envDuration("STEP_DELAY", 2*time.Second)
 	pollEvery := envDuration("POLL_EVERY", time.Second)
+	lease := envDuration("LEASE", 30*time.Second)
 	agentName := os.Getenv("AGENT_NAME")
 	if agentName == "" {
 		agentName = "refund"
@@ -75,8 +78,12 @@ func main() {
 
 	// No Ctrl+C handling on purpose: Ctrl+C kills the process instantly,
 	// exactly like a crash. Restart it and watch it resume.
-	log.Printf("worker started (pid %d): polling every %s. Ctrl+C = crash", os.Getpid(), pollEvery)
-	engine.RunWorker(ctx, pool, registry, pollEvery, log.Printf)
+	// Unique per process: two workers on one laptop get different pids.
+	host, _ := os.Hostname()
+	name := fmt.Sprintf("%s-%d", host, os.Getpid())
+	log.Printf("worker %s started: lease %s, polling every %s. Ctrl+C = crash", name, lease, pollEvery)
+	engine.RunWorker(ctx, pool, registry,
+		engine.WorkerConfig{Name: name, Lease: lease, PollEvery: pollEvery}, log.Printf)
 }
 
 // envDuration reads a duration like "30ms" from the environment, or returns def.

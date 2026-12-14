@@ -77,7 +77,8 @@ func TestChaosKillWorker(t *testing.T) {
 	startWorker := func() *exec.Cmd {
 		cmd := exec.Command(bin)
 		cmd.Env = append(os.Environ(),
-			"STEP_DELAY=60ms", "POLL_EVERY=50ms", "AGENT_NAME="+agent)
+			"STEP_DELAY=60ms", "POLL_EVERY=50ms", "AGENT_NAME="+agent,
+			"LEASE=1s") // a killed worker's run comes back after 1s (a run takes ~0.3s)
 		cmd.Stdout, cmd.Stderr = &output, &output
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)

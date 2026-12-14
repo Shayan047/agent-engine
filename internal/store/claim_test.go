@@ -150,3 +150,40 @@ func TestExpiredLeaseIsTakenOver(t *testing.T) {
 		t.Errorf("%d workers took over the run, want exactly 1", winners)
 	}
 }
+
+// A's lease expires while A is slow, and B claims the run. When A finally
+// finishes and releases, it must NOT free B's claim: the run stays B's.
+func TestReleaseOnlyIfStillMine(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	agent, ids := newRuns(t, ctx, pool, 1)
+	mine := []string{agent}
+
+	if _, ok, err := ClaimRun(ctx, pool, "worker-a", mine, 100*time.Millisecond); err != nil || !ok {
+		t.Fatalf("worker A got nothing: ok=%v err=%v", ok, err)
+	}
+	time.Sleep(200 * time.Millisecond) // A is slow: its lease runs out
+	if _, ok, err := ClaimRun(ctx, pool, "worker-b", mine, time.Minute); err != nil || !ok {
+		t.Fatalf("worker B could not take over: ok=%v err=%v", ok, err)
+	}
+
+	// A finishes late and releases "its" run.
+	if err := ReleaseRun(ctx, pool, ids[0], "worker-a", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := ClaimRun(ctx, pool, "worker-c", mine, time.Minute); err != nil || ok {
+		t.Errorf("worker C claimed the run while B still holds it: ok=%v err=%v", ok, err)
+	}
+	var owner string
+	pool.QueryRow(ctx, `SELECT claimed_by FROM runs WHERE id = $1`, ids[0]).Scan(&owner)
+	t.Logf("after A's late release, the run belongs to %s", owner)
+
+	// B's own release does free it.
+	if err := ReleaseRun(ctx, pool, ids[0], "worker-b", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := ClaimRun(ctx, pool, "worker-c", mine, time.Minute); err != nil || !ok {
+		t.Errorf("worker C could not claim after B released: ok=%v err=%v", ok, err)
+	}
+}
