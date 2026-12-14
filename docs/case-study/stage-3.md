@@ -94,17 +94,45 @@ one takes over.
   3. Sender crashes between delivering and marking ✅: same row, same message id, so the provider
      can drop the repeat.
 
+### 3.3 Leases — `c4c1637`
+
+- **Claude built:** a `lease_expires_at` column (migration 006, which also frees claims made
+  before leases existed). `ClaimRun` takes a lease length; a run is free if it was never claimed
+  **or** its lease has expired. Expiry is set and checked with Postgres's `now()`.
+- **What I asked:** "Can't tell dead from slow: heartbeats fix that, right?" → mostly: slow yes;
+  a frozen or cut-off worker looks exactly like a dead one, so it has to be made harmless when it
+  wakes up (3.6, 3.7). Also asked whether "right away" meant before the lease ended (yes).
+- **New to me:** a claim with a time limit; one clock (the database's) for everyone.
+- **Tested / demoed:** A claims 1 run for 1 s and "crashes"; B asks at once → nothing; after the
+  lease, 5 workers ask together → exactly 1 gets it. With the expiry check removed → 0 get it
+  (test fails).
+- **Predictions:** 3 of 3 right, and I explained why only one of the five gets it: the row lock
+  makes them take turns, and the winner renews the lease inside it.
+- **Paused** after the predictions (2026-12-10); the quiz was my warm-up when I came back
+  (2026-12-14).
+- **Quiz:**
+  1. 5 s vs 10 min lease ⚠️. 10 min ✅ (a crashed worker's run waits 10 minutes). For 5 s I
+     assumed heartbeats already existed; without them every 40 s LLM step outlives its lease and
+     another worker takes over mid-step.
+  2. Lease expires while A is still in a 40 s LLM call ✅: B claims and redoes the LLM step, A
+     saves first at second 40, B's later save is refused. I added myself that in the refund step
+     this means a second Stripe call: harmless thanks to the key, but wasted work.
+  3. Transaction around the Stripe call, crash before commit ✅ (this time to the end): the next
+     worker calls Stripe again; no key → 2 refunds, key → 1.
+
 ## Cases covered so far
 
 - Several workers claiming at the same instant: every run goes to exactly one of them.
 - A worker stopped halfway through a claim doesn't hold up the others.
+- A crashed worker's run: freed when its lease expires, then taken over by exactly one worker.
 - Several processes starting at the same time on a database that needs migrating.
 - A worker crashing in the middle of a migration while others wait.
 
 ## Cases still open
 
 - A worker that **freezes** while holding the migration lock: the others wait with no time limit.
-- **A crashed worker's claim** stays forever: its run never finishes, even if that worker restarts.
+- A worker that is **slow, not dead**: its lease expires mid-step and another worker repeats the step.
+- A worker that **wakes up** after its lease was taken keeps working on the run.
 - The worker loop doesn't claim yet, so **several workers** still pick the same run: duplicated LLM calls and wasted work.
 - **Two senders** would deliver the same outbox row twice.
 - Everything listed as open at the end of stage 2, except the migration race.
@@ -122,8 +150,13 @@ one takes over.
 - **SKIP LOCKED.** I expected B to wait for A's locked row, twice (2 runs, then 1 run). It never
   waits: the next free run, or nothing.
 
+- **Lease length.** I judged a 5 s lease as if heartbeats already existed. Without them, a
+  short lease means taking over runs that are still being worked on. (3.3 Q1)
+
 ## Strong areas
 
+- 3.3: predicted the takeover test completely, and told the "transaction around Stripe" story to
+  the end this time (a stage 2 weak spot).
 - Explained by myself why the lock alone isn't enough and the column is needed (3.2).
 - Pushed back on a quiz question with a real argument instead of guessing what Claude wanted.
 - Worked out that the lock lives in the database, not in a connection.
@@ -136,6 +169,8 @@ one takes over.
   whole run.
 - Find and mark in one statement; skip locked rows instead of queueing behind them.
 - A worker claims only runs of agents it has code for.
+- Claims expire (leases) instead of waiting for their owner to give them back; the expiry uses
+  the database clock, never the workers' clocks.
 - One lock around the whole of `Migrate`, taken before the check, inside `Migrate` itself so no
   worker can forget it.
 - A Postgres advisory lock rather than one chosen "migrator" worker: if that one were down,
