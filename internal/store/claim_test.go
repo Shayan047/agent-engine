@@ -187,3 +187,22 @@ func TestReleaseOnlyIfStillMine(t *testing.T) {
 		t.Errorf("worker C could not claim after B released: ok=%v err=%v", ok, err)
 	}
 }
+
+// A heartbeat extends only the caller's own lease: the owner gets true, a
+// worker that lost the run gets false and changes nothing.
+func TestExtendLeaseOnlyIfMine(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	agent, ids := newRuns(t, ctx, pool, 1)
+
+	if _, ok, err := ClaimRun(ctx, pool, "worker-b", []string{agent}, time.Minute); err != nil || !ok {
+		t.Fatalf("worker B got nothing: ok=%v err=%v", ok, err)
+	}
+	if ok, err := ExtendLease(ctx, pool, ids[0], "worker-b", time.Minute); err != nil || !ok {
+		t.Errorf("owner's heartbeat: ok=%v err=%v, want true", ok, err)
+	}
+	if ok, err := ExtendLease(ctx, pool, ids[0], "worker-a", time.Minute); err != nil || ok {
+		t.Errorf("non-owner's heartbeat: ok=%v err=%v, want false", ok, err)
+	}
+}

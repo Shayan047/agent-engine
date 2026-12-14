@@ -16,7 +16,7 @@ type Registry map[string]AgentFunc
 // WorkerConfig says who a worker is and how it paces itself.
 type WorkerConfig struct {
 	Name      string        // unique per process, e.g. "laptop-8532"; written into claimed_by
-	Lease     time.Duration // how long a claim lasts; no heartbeats yet, so longer than a whole run
+	Lease     time.Duration // how long a claim lasts without a heartbeat; extended every Lease/3
 	PollEvery time.Duration // pause when there is nothing to claim, and before retrying a failed run
 }
 
@@ -54,7 +54,22 @@ func RunWorker(ctx context.Context, pool *pgxpool.Pool, agents Registry,
 func work(ctx context.Context, pool *pgxpool.Pool, agents Registry, cfg WorkerConfig,
 	run store.RunRef, logf func(format string, args ...any)) bool {
 	logf("worker %s: claimed run %d (%s)", cfg.Name, run.ID, run.Agent)
+
+	// Heartbeat in the background while the agent runs (lane 2 of this run).
+	hbCtx, stopHeartbeat := context.WithCancel(ctx)
+	hbDone := make(chan struct{})
+	go func() {
+		heartbeat(hbCtx, pool, cfg, run.ID, logf)
+		close(hbDone)
+	}()
+
 	err := Execute(ctx, pool, run.ID, agents[run.Agent])
+
+	// Stop the heartbeat and WAIT until it has returned, before releasing:
+	// a tick landing after the release would push the lease forward again
+	// and keep the run blocked for a whole lease.
+	stopHeartbeat()
+	<-hbDone
 
 	retryAfter := time.Duration(0)
 	switch {
@@ -76,4 +91,30 @@ func work(ctx context.Context, pool *pgxpool.Pool, agents Registry, cfg WorkerCo
 		logf("worker %s: %v", cfg.Name, err)
 	}
 	return retryAfter == 0
+}
+
+// heartbeat extends the lease on a run every Lease/3 until ctx is cancelled
+// (the run ended). Three beats per lease, so one slow or failed beat doesn't
+// lose the run. If the worker crashes, the beats simply stop and the lease
+// runs out: nobody has to detect the crash.
+func heartbeat(ctx context.Context, pool *pgxpool.Pool, cfg WorkerConfig, runID int64,
+	logf func(format string, args ...any)) {
+	ticker := time.NewTicker(cfg.Lease / 3)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			ok, err := store.ExtendLease(ctx, pool, runID, cfg.Name, cfg.Lease)
+			if err != nil && ctx.Err() == nil {
+				logf("worker %s: heartbeat run %d: %v", cfg.Name, runID, err) // next beat may work
+			}
+			if err == nil && !ok {
+				// Another worker owns the run now. Stopping our own work is 3.6.
+				logf("worker %s: lost the lease on run %d", cfg.Name, runID)
+				return
+			}
+		}
+	}
 }

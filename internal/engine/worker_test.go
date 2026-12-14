@@ -134,3 +134,56 @@ func TestTwoWorkersShareRuns(t *testing.T) {
 	}
 	t.Logf("worker-a did %d runs, worker-b did %d runs", perWorker["worker-a"], perWorker["worker-b"])
 }
+
+// One step takes 1s, more than three times the 300ms lease. Heartbeats keep
+// the lease alive, so the second worker never takes the run over: the step's
+// work runs exactly once.
+func TestHeartbeatKeepsLongRun(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	agentName := fmt.Sprintf("heartbeat-test-%d", time.Now().UnixNano())
+
+	var mu sync.Mutex
+	var doneBy []string // every worker that started the slow step
+	agentFor := func(worker string) AgentFunc {
+		return func(ctx context.Context, r *Run) error {
+			_, err := Step(ctx, r, "decide", func(context.Context, string) (string, error) {
+				mu.Lock()
+				doneBy = append(doneBy, worker)
+				mu.Unlock()
+				time.Sleep(time.Second) // a slow LLM call, longer than the lease
+				return "approve", nil
+			})
+			return err
+		}
+	}
+	id, err := store.StartRun(ctx, pool, agentName, agentName, map[string]int{"order_id": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	workerCtx, stopWorkers := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	for _, name := range []string{"worker-a", "worker-b"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			RunWorker(workerCtx, pool, Registry{agentName: agentFor(name)},
+				WorkerConfig{Name: name, Lease: 300 * time.Millisecond, PollEvery: 20 * time.Millisecond}, t.Logf)
+		}()
+	}
+	for status, _ := store.RunStatus(ctx, pool, id); status != "completed"; status, _ = store.RunStatus(ctx, pool, id) {
+		if ctx.Err() != nil {
+			t.Fatalf("timed out, status %q", status)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	stopWorkers()
+	wg.Wait()
+
+	t.Logf("slow step started by %v", doneBy)
+	if len(doneBy) != 1 {
+		t.Errorf("slow step ran %d times, want exactly 1", len(doneBy))
+	}
+}

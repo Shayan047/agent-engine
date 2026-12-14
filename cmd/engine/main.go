@@ -38,8 +38,9 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// LEASE: how long a claimed run stays ours. With no heartbeats yet it must
-	// be longer than a whole run (refund at 2s steps: about 6s).
+	// LEASE: how long a claimed run stays ours without a heartbeat. Heartbeats
+	// extend it every LEASE/3, so a run may take longer than LEASE; after a
+	// crash, another worker takes over within LEASE.
 	// Settings the chaos test changes (the defaults suit a human watching):
 	// short steps so kills land everywhere, fast polling, and an agent name
 	// of its own so this worker ignores every other run in the database.

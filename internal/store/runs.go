@@ -44,6 +44,21 @@ func ReleaseRun(ctx context.Context, pool *pgxpool.Pool, runID int64, worker str
 	return nil
 }
 
+// ExtendLease is a heartbeat: "still working on it, push my lease forward".
+// It returns false if the run is no longer ours (our lease expired and another
+// worker claimed it). Same "AND claimed_by = worker" as ReleaseRun: we may
+// only extend our OWN claim, never stretch someone else's.
+func ExtendLease(ctx context.Context, pool *pgxpool.Pool, runID int64, worker string, lease time.Duration) (bool, error) {
+	tag, err := pool.Exec(ctx,
+		`UPDATE runs SET lease_expires_at = now() + $3::interval
+		  WHERE id = $1 AND claimed_by = $2`,
+		runID, worker, lease)
+	if err != nil {
+		return false, fmt.Errorf("store: extend lease on run %d: %w", runID, err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // ClaimRun marks the oldest free run as worker's own for the length of lease,
 // and returns it. ok is false when there is nothing to claim.
 //
