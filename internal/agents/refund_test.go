@@ -12,6 +12,7 @@ import (
 	"github.com/Shayan047/agent-engine/internal/engine"
 	"github.com/Shayan047/agent-engine/internal/fakestripe"
 	"github.com/Shayan047/agent-engine/internal/store"
+	"github.com/Shayan047/agent-engine/internal/testutil"
 )
 
 // The stage-1 gap, closed: the worker dies AFTER Stripe refunded but BEFORE
@@ -33,7 +34,7 @@ func TestCrashInsideRefundRefundsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	order := time.Now().UnixNano() // an order no earlier test run has used
+	order := testutil.UniqueID(t, ctx, pool) // an order no other test uses
 	runID, err := store.StartRun(ctx, pool, fmt.Sprintf("refund-order-%d", order),
 		"refund", map[string]int64{"order_id": order})
 	if err != nil {

@@ -20,6 +20,7 @@ import (
 	"github.com/Shayan047/agent-engine/internal/fakemail"
 	"github.com/Shayan047/agent-engine/internal/fakestripe"
 	"github.com/Shayan047/agent-engine/internal/store"
+	"github.com/Shayan047/agent-engine/internal/testutil"
 )
 
 const (
@@ -60,11 +61,10 @@ func TestChaosKillWorker(t *testing.T) {
 	// 2. Ten refund runs under an agent name of our own, so the worker
 	// ignores every other run in the database (and other tests ignore ours).
 	agent := fmt.Sprintf("refund-chaos-%d", time.Now().UnixNano())
-	base := time.Now().UnixNano()
 	orders := make([]int64, numRuns)
 	runIDs := make([]int64, numRuns)
 	for i := range orders {
-		orders[i] = base + int64(i)
+		orders[i] = testutil.UniqueID(t, ctx, pool) // orders no other test uses
 		runIDs[i], err = store.StartRun(ctx, pool, fmt.Sprintf("%s-order-%d", agent, i),
 			agent, map[string]int64{"order_id": orders[i]})
 		if err != nil {

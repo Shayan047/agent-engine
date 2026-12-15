@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Shayan047/agent-engine/internal/db"
+	"github.com/Shayan047/agent-engine/internal/testutil"
 )
 
 // Our engine re-sends the refund with the same key (a step redone after a
@@ -24,7 +25,7 @@ func TestRefundRemembersKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	order := time.Now().UnixNano() // an order no earlier test run has used
+	order := testutil.UniqueID(t, ctx, pool) // an order no other test uses
 	key := fmt.Sprintf("run%d-step2", order)
 
 	first, err := stripe.Refund(ctx, key, order, 5000)

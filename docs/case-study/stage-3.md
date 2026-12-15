@@ -245,6 +245,9 @@ one takes over.
   this Windows clock only moves every ~0.5 ms (measured). Two test programs starting in the same
   half millisecond get the same order id and count each other's refunds. Old flaky test, not
   from 3.6.
+  I asked how the clock fits in when Postgres auto-increments ids → those are run ids; the
+  order id is the shop's number, which tests have to make up. Fixed: tests take order ids from a
+  Postgres sequence (`testutil.UniqueID`); 3 full runs green.
 
 ## Cases covered so far
 
