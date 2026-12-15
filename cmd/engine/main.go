@@ -75,7 +75,9 @@ func main() {
 		time.Sleep(stepDelay / 2)
 		return nil
 	}
-	go engine.RunSender(ctx, pool, "email", deliver, pollEvery, log.Printf)
+	// The sender claims emails for LEASE too: far longer than a pass takes, so
+	// a fixed claim is enough (no heartbeats), and after a crash they come back.
+	go engine.RunSender(ctx, pool, "email", deliver, lease, pollEvery, log.Printf)
 
 	// No Ctrl+C handling on purpose: Ctrl+C kills the process instantly,
 	// exactly like a crash. Restart it and watch it resume.
