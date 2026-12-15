@@ -2,8 +2,8 @@
 
 ## Where we are
 - Stage: 3 — Multiple workers (leases, heartbeats). Chunks: 3.1 migration lock · 3.2 claim a run · 3.3 leases · 3.4 worker uses claims · 3.5 heartbeats · 3.6 stop when the lease is lost · 3.7 fencing tokens (explain from zero) · 3.8 safe senders · 3.9 chaos with 3 workers
-- Last: 3.5 heartbeats (2026-12-14, commit c579a77)
-- Next: 3.6 stop when the lease is lost (a worker that lost its run stops working on it)
+- Last: 3.6 stop when the lease is lost (built 2026-12-14, quiz 2026-12-15, commit fef0d2d)
+- Next: 3.7 fencing tokens (explain from zero): the database refuses saves from a worker that lost the run
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -176,9 +176,15 @@
 - **Every Lease/3, not every Lease** — one slow or failed beat doesn't lose the run: the lease still has 2/3 left and the next beat renews it. Lost only after a whole lease with no successful beat (~3 in a row)
 - **Stop the heartbeat, WAIT, then release** — `stopHeartbeat()` only sends a signal; a beat already on its way to Postgres could land after the release and lock the run for another 30s. `<-hbDone` waits until the goroutine returned → the release is always the last write — `internal/engine/worker.go → work`
 - **A heartbeat proves alive, not progress** — Stripe call hangs forever (no timeout): the process lives, the beats keep coming, the lease never expires → run 7 stuck forever, no takeover. Fix: a timeout on every outside call (stage 4)
-- **Lost the lease** — a beat finds `claimed_by` is someone else → ExtendLease returns false → the heartbeat stops and logs it. The run itself keeps going until 3.6
+- **Lost the lease** — a beat finds `claimed_by` is someone else → ExtendLease returns false → the heartbeat presses the run's stop button (`lost()`) and returns by itself
+- **ctx = a stop button passed down** — whoever holds it can check "pressed?" and quit. Tree: worker ctx (Ctrl+C) → run ctx + heartbeat ctx (children). Cancelling a parent cancels its children, never the other way round; a goroutine can be HANDED a sibling's cancel function. A goroutine that stops by itself just returns — `internal/engine/worker.go → work`
+- **Stop when the lease is lost (3.6)** — each run executes under its own run ctx; the heartbeat cancels it when the run isn't ours → the step's save fails (pgx sees the cancel), `Step` starts nothing new, `work` logs "stopped run 7", the release changes nothing, the worker takes its next run. Broken on purpose (no `lost()`): A ran the refund, saved #2 and #3 and marked the run completed while B owned it
+- **Cancel is a request, not a kill** — code must check `ctx.Err()`; a request already sent to Stripe can't be unsent (stop = don't start anything new, don't save; never "undo"). That's why `Step` checks the ctx itself before a live step instead of trusting the work to — `internal/engine/step.go → Step`
+- **The gap (→ 3.7)** — A only finds out at its next beat (up to Lease/3). In between, a woken-up A can still save a step: its #2 wins, the owner B's #2 gets ErrConflict. B's conflict is a TEMPORARY error: B releases, claims again, replays A's #2 and finishes the run. Wrong: a worker that no longer owns the run wrote the diary, and the owner had to follow it
 
 ## Why we chose this
+- **A run ctx per run instead of cancelling the worker's ctx on a lost lease** — the worker ctx is Ctrl+C: cancelling it ends the whole program (sender too) until someone restarts it. A lost lease is normal (a network hiccup), so it must stop one run, not a healthy worker.
+- **`Step` checks the ctx itself instead of trusting each step's work to** — the work is the agent developer's code and may ignore ctx (a sleep, a client without ctx); the engine promises "no new step after a lost lease" whatever the work does.
 - **Heartbeat goroutine instead of extending the lease after each step** — after-each-step ties the lease to step length: a 40s Stripe call outlives a 30s lease and is taken over mid-step; a longer lease brings back slow takeover after a crash. The goroutine beats whatever the step is doing.
 - **Pause after a temporary error instead of `ORDER BY random()`** — random still picks the broken run again by luck, retries it at full speed, and drops oldest-first fairness; the pause keeps the order and keeps the broken run out for a moment.
 - **Release only if `claimed_by` is still me instead of `WHERE id = $1`** — a slow worker whose lease was taken would end the new owner's lease, and a third worker would claim the same run: double work.
@@ -240,6 +246,8 @@
 - `internal/engine/execute.go → Execute` — refuses finished runs, resumes, runs the agent, then switch: nil → completed, ErrNonDeterminism → failed, other error → nothing (stays running).
 - `internal/store/runs.go → FinishRun` — final event + `UPDATE … WHERE status='running'` in one transaction; RowsAffected ≠ 1 → error → rollback.
 - `internal/engine/worker.go → RunWorker` — (3.4) loop: ClaimRun → work → claim again at once; nothing claimed or an error → `select` wait-or-stop. No memory between passes.
+- `internal/engine/worker.go → work (3.6)` — `runCtx, stopRun := WithCancel(ctx)` → Execute(runCtx); the heartbeat gets `stopRun`; `case runCtx.Err() != nil && ctx.Err() == nil` = lost lease, not Ctrl+C.
+- `internal/engine/step.go → Step (ctx check)` — before a live step: `if ctx.Err() != nil` → return it, work never called.
 - `internal/engine/worker.go → heartbeat` — ticker every Lease/3 → ExtendLease; returns on ctx cancel or when the run isn't ours any more.
 - `internal/engine/worker.go → work (3.5)` — start heartbeat goroutine → Execute → stopHeartbeat() → `<-hbDone` (wait) → release.
 - `internal/store/runs.go → ExtendLease` — same UPDATE as ReleaseRun with `+ lease`; RowsAffected 1 = still ours, 0 = lost.
@@ -260,11 +268,14 @@ Spaced repetition: each spot has a level and a due date. Correct when due → le
 Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L5 monthly (mastered, still asked). Never removed.
 
 **L0 (ask at the next quiz)**
-- **Plain FOR UPDATE waits, then re-checks the row** — said D waits for A's row, then takes it and runs it a 2nd time. Waiting: right. But after A commits, Postgres re-checks D's WHERE on the new row (claimed by A → no match) and moves on to the next free row, or returns nothing. No double claim, only lost time. Check and lock in ONE statement = no stale check. `⚠️12-14`
+- **A conflict doesn't end the run** — said both A and B stop after step #2 and the run never finishes. A stops (lost lease). B's ErrConflict is a TEMPORARY error: Execute returns it, B releases with a pause (it still owns the run), claims again, replays the saved #2 (A's result) and finishes the run. `⚠️12-15`
 - **Lease length without heartbeats** — answered as if heartbeats already existed ("the worker can always update the lease"). With no heartbeats, a 5s lease expires during EVERY 40s LLM step → another worker takes over → duplicated work on most runs. 10 min: a crashed worker's run waits 10 min (got that right). `⚠️12-14`
 - **A claim blocks its own owner too** — A crashes and restarts with the same name: the query asks for `claimed_by IS NULL`, so A doesn't get run 1 back either. Refund done, no email, stuck forever → a claim needs an expiry. Worked out both branches, didn't commit to one. `⚠️12-10`
-- **A lock doesn't refresh an old check** — "check first, lock only if not done": B checks ("no"), waits for A's lock, then acts on the old "no" and runs the migration again → error. They don't run at the same time; B runs second, on stale info. Fix: check (again) AFTER getting the lock. `⚠️12-10`
 - **Who does what: StartRun / Execute / Resume / Step** — StartRun: run row + RunStarted in one tx, returns the id. Worker → Execute: refuses finished runs → Resume (loads the diary, runs nothing) → agent code → Step per step (replay or run+save) → FinishRun. Knew the flow, not the roles. Resume runs NOTHING (only loads the diary); Step is what skips Stripe, by checking position i < number of saved steps. Registry lookup happens in the worker loop, before Execute. Memory hook: **Resume = Read, Step = Skip-or-do**; Execute only calls them and finishes the run. A temporary error: Step saves nothing and returns it → **Execute** sees it and does nothing (FinishRun is NOT called at all) → next RunWorker pass (~1s) → Resume → Step redoes it. Finding run 42 = **RunWorker** (via ListRunning). Skipping the refund = **Step**, NOT the agent code (the agent code only lists the steps). Step keys: **Step BUILDS** the key, the **work function** (agent developer's code) SENDS it to Stripe — same split: Step decides, work acts. Outbox: `store.EnqueueOutbox` WRITES the row; `engine.Enqueue` OWNS the transaction (begins AND commits: "whoever opens it commits it"); Step isn't involved — Enqueue is a sibling kind of step. Review 12-10: 4 of 5 right; said Execute *notices* the unfinished run → that's **RunWorker** (it finds; Execute is handed the id). `⚠️12-07 ⚠️12-07 ⚠️12-08 ⚠️12-08 ⚠️12-08 ❌12-08 ⚠️12-09 ⚠️12-10`
+
+**L1 (due 2026-12-16)**
+- **Plain FOR UPDATE waits, then re-checks the row** — said D waits for A's row, then takes it and runs it a 2nd time. Waiting: right. But after A commits, Postgres re-checks D's WHERE on the new row (claimed by A → no match) and moves on to the next free row, or returns nothing. No double claim, only lost time. Check and lock in ONE statement = no stale check. Review 12-15: "it checks again after the wait" ✅. `⚠️12-14 ✅12-15`
+- **A lock doesn't refresh an old check** — "check first, lock only if not done": B checks ("no"), waits for A's lock, then acts on the old "no" and runs the migration again → error. They don't run at the same time; B runs second, on stale info. Fix: check (again) AFTER getting the lock. Review 12-15: contrasted with FOR UPDATE, which re-checks after the wait ✅. `⚠️12-10 ✅12-15`
 
 **L1 (due 2026-12-15)**
 - **Why not hold the row lock for the whole run** — thought it's the same as a `claimed_by` column, since the run is reserved either way. For the run yes; the difference is the COST of the reservation: a lock needs an open transaction = a busy connection the whole time, and steps can't be committed along the way (crash → all steps lost). A column is just a saved value. Review 12-14: named both (a busy connection per run; steps can't be committed, so a crash loses the diary) ✅. `❌12-10 ✅12-14`
@@ -300,6 +311,7 @@ Intervals: L0 next quiz · L1 1 day · L2 3 days · L3 1 week · L4 2 weeks · L
 - **Leaked transaction ≠ crash** — no crash = connection stays open, Postgres frees nothing; leaks drain the pool until the engine freezes. `defer tx.Rollback` prevents it. `❌12-07 ✅12-07`
 
 ## Interview lines
+- **"How does a worker stop when it loses its lease?"** — Each job runs under its own cancellable context; when a heartbeat finds the lease gone it cancels that context, so no new step starts and nothing more is saved. Cancellation is cooperative and can't recall a request already sent, so the database must also refuse writes from a stale owner (fencing tokens).
 - **"What does a heartbeat prove?"** — Only that the process is alive and can reach the database, not that the work is progressing: a call hung without a timeout keeps the lease alive forever. So heartbeats go together with timeouts on every outside call.
 - **"Concurrency vs parallelism?"** — Concurrency is having several tasks in progress at once, maybe taking turns; parallelism is running them at the same instant on different cores. Go's goroutines are concurrent and the runtime runs them in parallel across cores; a goroutine waiting on I/O uses no CPU.
 - **"How do you find out a worker died?"** — We don't try to: each claim is a lease with an expiry set by the database clock, and an expired lease makes the job claimable again. A slow worker extends its lease with heartbeats; a frozen one is indistinguishable from a dead one, so it must be made harmless when it wakes up.

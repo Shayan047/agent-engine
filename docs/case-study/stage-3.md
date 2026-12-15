@@ -199,6 +199,48 @@ one takes over.
   3. Review, hold the row lock for the whole run ✅ (a 3.2 weak spot): a busy connection per
      run, and steps can't be committed, so a crash leaves an empty diary.
 
+### 3.6 Stop when the lease is lost — `fef0d2d`
+
+- **Claude built:** each run executes under its own run ctx, a child of the worker's ctx. The
+  heartbeat is handed that run's cancel function and calls it when a beat finds the run belongs
+  to someone else. `Step` checks the ctx before starting a live step. `work` recognises "my run
+  was cancelled but Ctrl+C wasn't pressed" and logs that the run belongs to another worker now.
+- **What I asked:**
+  - "What is ctx? And isn't the heartbeat a child ctx too?" → a stop button passed down; yes,
+    both the run ctx and the heartbeat ctx are children of the worker ctx. New: the heartbeat is
+    handed its sibling's button.
+  - "Why mention that cancel is a request, not a kill?" → a refund already sent to Stripe can't
+    be unsent; stop means "start nothing new, save nothing", not "undo".
+  - "The heartbeat presses run 7's button, but what about itself?" → it simply returns; a
+    button is only needed to stop someone else.
+  - Paused after the predictions (2026-12-14); the quiz was my warm-up the next day.
+- **Tested / demoed:**
+  - A "freezes" inside the first step while the test hands the run to B: A's first step isn't
+    saved, the refund step never runs, the run stays B's.
+  - Broken on purpose (no button press): A noticed it lost the run, but ran the refund, saved
+    steps #2 and #3 and marked the run completed while B owned it.
+- **Predictions:**
+  1. The log lines ✅, except the middle one: "lost the lease" comes from the heartbeat.
+  2. Decide not saved by A ✅, but my reason was "it got approve". Actually its save was
+     refused because the button was already pressed.
+  3. "The refund runs once" ❌ for the test, which only pretends B exists, so it ran 0 times.
+     For a real B my answer was right. I pictured a real B taking over, and the test
+     description hadn't said B was faked.
+- **Quiz:**
+  1. Cancel the worker's ctx instead of a run ctx ✅: the whole worker shuts down and stays
+     down; a run ctx stops one run and the worker takes the next.
+  2. A saves step #2 in the gap, before its next beat ⚠️. Right: A's save wins, B's is refused by
+     `(run_id, seq)`, and B's Stripe repeat is harmless. Wrong: "both stop and the run never
+     finishes". B's conflict is a temporary error: B claims again, replays A's #2 and finishes.
+     What is really wrong: a worker that no longer owns the run wrote the diary (→ 3.7).
+  3. Review, why plain `FOR UPDATE` doesn't go stale but "check, then lock" did ✅ (two weak
+     spots answered together): Postgres checks again after the wait; our migration code didn't.
+- **Found while committing:** the fake Stripe test failed once ("money moved 2 times"), while
+  3 full runs right after it passed. Cause: tests pick "unique" order ids from the clock, and
+  this Windows clock only moves every ~0.5 ms (measured). Two test programs starting in the same
+  half millisecond get the same order id and count each other's refunds. Old flaky test, not
+  from 3.6.
+
 ## Cases covered so far
 
 - Several workers claiming at the same instant: every run goes to exactly one of them.
@@ -212,12 +254,13 @@ one takes over.
 - A release that fails (database down) heals itself when the lease expires.
 - A run longer than its lease: heartbeats keep it with its worker; a crash still frees it
   within one lease.
+- A worker that finds out it lost the run stops working on it, and goes on to other runs.
 
 ## Cases still open
 
 - A worker that **freezes** while holding the migration lock: the others wait with no time limit.
-- A worker that is **frozen or cut off** for longer than its lease: its beats stop, another
-  worker takes over, and when it wakes up it carries on working on the run.
+- **The gap**: a worker that wakes up after losing its run only finds out at its next beat
+  (up to Lease/3). Until then it can still save a step, and the real owner has to follow it.
 - A call that **hangs forever** (no timeout): the heartbeats keep the run's lease alive and
   nobody ever takes it over.
 - **Two senders** deliver the same outbox row twice: seen in the 3.4 demo, every email arrived twice.
@@ -246,8 +289,14 @@ one takes over.
 - **When the takeover happens.** I first said 1 s after the crash; it's when the lease runs out.
   Clicked when I watched the slow demo with a 25 s lease.
 
+- **A conflict doesn't end the run.** I thought both workers stop after a clash and the run never
+  finishes. The loser's conflict is a temporary error: it claims again, replays and finishes.
+  (3.6 Q2)
+
 ## Strong areas
 
+- 3.6: two old weak spots answered together (stale check vs FOR UPDATE's re-check), and saw that
+  cancelling the worker's ctx would take a healthy worker down.
 - 3.5: quiz 3 of 3 and predictions 3 of 3. Saw on my own that a heartbeat can't tell a hung call
   from progress, and named both costs of holding the row lock (a 3.2 weak spot, now fixed).
 - 3.4: saw that a failed release is just like a crash (the lease handles it), and argued why
@@ -272,6 +321,8 @@ one takes over.
   once, so a broken run can't starve the others.
 - Heartbeats from their own goroutine every Lease/3, instead of extending the lease after each
   step; stop and wait for the heartbeat before releasing.
+- A run ctx per run, cancelled by the heartbeat on a lost lease, instead of cancelling the
+  worker's ctx; `Step` checks it itself instead of trusting each step's work to.
 - Claims expire (leases) instead of waiting for their owner to give them back; the expiry uses
   the database clock, never the workers' clocks.
 - One lock around the whole of `Migrate`, taken before the check, inside `Migrate` itself so no
