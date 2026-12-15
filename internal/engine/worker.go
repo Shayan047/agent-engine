@@ -55,15 +55,21 @@ func work(ctx context.Context, pool *pgxpool.Pool, agents Registry, cfg WorkerCo
 	run store.RunRef, logf func(format string, args ...any)) bool {
 	logf("worker %s: claimed run %d (%s)", cfg.Name, run.ID, run.Agent)
 
+	// The run gets its own stop button (child of ctx): pressing it stops this
+	// run only, and the worker goes on to the next one.
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+
 	// Heartbeat in the background while the agent runs (lane 2 of this run).
+	// It holds the run's stop button and presses it if the lease is lost.
 	hbCtx, stopHeartbeat := context.WithCancel(ctx)
 	hbDone := make(chan struct{})
 	go func() {
-		heartbeat(hbCtx, pool, cfg, run.ID, logf)
+		heartbeat(hbCtx, pool, cfg, run.ID, stopRun, logf)
 		close(hbDone)
 	}()
 
-	err := Execute(ctx, pool, run.ID, agents[run.Agent])
+	err := Execute(runCtx, pool, run.ID, agents[run.Agent])
 
 	// Stop the heartbeat and WAIT until it has returned, before releasing:
 	// a tick landing after the release would push the lease forward again
@@ -79,6 +85,10 @@ func work(ctx context.Context, pool *pgxpool.Pool, agents Registry, cfg WorkerCo
 		// already finished by someone else: nothing to do
 	case errors.Is(err, ErrNonDeterminism):
 		logf("worker %s: run %d failed: %v", cfg.Name, run.ID, err)
+	case runCtx.Err() != nil && ctx.Err() == nil:
+		// Our button was pressed, not Ctrl+C: the lease was lost and another
+		// worker owns the run. Stop and move on; the release below changes nothing.
+		logf("worker %s: stopped run %d, it belongs to another worker now", cfg.Name, run.ID)
 	default:
 		// Temporary: the run stays "running". Free it after a pause, so this
 		// worker moves on to other runs instead of hammering a broken one.
@@ -97,8 +107,11 @@ func work(ctx context.Context, pool *pgxpool.Pool, agents Registry, cfg WorkerCo
 // (the run ended). Three beats per lease, so one slow or failed beat doesn't
 // lose the run. If the worker crashes, the beats simply stop and the lease
 // runs out: nobody has to detect the crash.
+//
+// If a beat finds the run is no longer ours, it calls lost (presses the run's
+// stop button) and returns.
 func heartbeat(ctx context.Context, pool *pgxpool.Pool, cfg WorkerConfig, runID int64,
-	logf func(format string, args ...any)) {
+	lost func(), logf func(format string, args ...any)) {
 	ticker := time.NewTicker(cfg.Lease / 3)
 	defer ticker.Stop()
 	for {
@@ -111,8 +124,9 @@ func heartbeat(ctx context.Context, pool *pgxpool.Pool, cfg WorkerConfig, runID 
 				logf("worker %s: heartbeat run %d: %v", cfg.Name, runID, err) // next beat may work
 			}
 			if err == nil && !ok {
-				// Another worker owns the run now. Stopping our own work is 3.6.
+				// Another worker owns the run now: stop our own work on it.
 				logf("worker %s: lost the lease on run %d", cfg.Name, runID)
+				lost()
 				return
 			}
 		}

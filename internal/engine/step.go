@@ -73,6 +73,12 @@ func Step[T any](ctx context.Context, r *Run, name string, work func(ctx context
 		return replay[T](r, i, name)
 	}
 
+	// Told to stop (lost lease, shutdown)? Then start nothing new. The work
+	// might ignore ctx, so we don't leave it to the work to notice.
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+
 	// Live: do the work for real. If it fails, nothing is saved, so the
 	// next execution will try this step again.
 	//

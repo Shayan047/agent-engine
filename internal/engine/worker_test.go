@@ -187,3 +187,59 @@ func TestHeartbeatKeepsLongRun(t *testing.T) {
 		t.Errorf("slow step ran %d times, want exactly 1", len(doneBy))
 	}
 }
+
+// Worker A "freezes" in the first step, and meanwhile worker B takes the run.
+// When A's heartbeat finds out, A must stop: its first step isn't saved and
+// the refund step never runs. (B is played by hand, so timing can't flake.)
+func TestLostLeaseStopsRun(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	agentName := fmt.Sprintf("lost-lease-test-%d", time.Now().UnixNano())
+
+	var refunds atomic.Int32
+	agent := func(ctx context.Context, r *Run) error {
+		if _, err := Step(ctx, r, "decide", func(context.Context, string) (string, error) {
+			// While A is frozen, its lease runs out and B claims the run.
+			if _, err := pool.Exec(ctx, `UPDATE runs SET claimed_by = 'worker-b',
+				lease_expires_at = now() + interval '1 minute' WHERE id = $1`, r.ID); err != nil {
+				return "", err
+			}
+			time.Sleep(300 * time.Millisecond) // A wakes up; its next beat (every 100ms) finds the run gone
+			return "approve", nil
+		}); err != nil {
+			return err
+		}
+		_, err := Step(ctx, r, "refund", func(context.Context, string) (string, error) {
+			refunds.Add(1)
+			return "re_1", nil
+		})
+		return err
+	}
+
+	id, err := store.StartRun(ctx, pool, agentName, agentName, map[string]int{"order_id": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, ok, err := store.ClaimRun(ctx, pool, "worker-a", []string{agentName}, 300*time.Millisecond)
+	if err != nil || !ok {
+		t.Fatalf("worker A got nothing: ok=%v err=%v", ok, err)
+	}
+	work(ctx, pool, Registry{agentName: agent},
+		WorkerConfig{Name: "worker-a", Lease: 300 * time.Millisecond, PollEvery: 20 * time.Millisecond}, run, t.Logf)
+
+	if n := refunds.Load(); n != 0 {
+		t.Errorf("A ran the refund step %d times after losing the run, want 0", n)
+	}
+	history, _ := store.LoadHistory(ctx, pool, id)
+	for _, e := range history {
+		if e.Type == "StepCompleted" {
+			t.Errorf("A saved step #%d after losing the run", e.Seq)
+		}
+	}
+	var owner string
+	pool.QueryRow(ctx, `SELECT claimed_by FROM runs WHERE id = $1`, id).Scan(&owner)
+	if owner != "worker-b" {
+		t.Errorf("run belongs to %q, want worker-b", owner)
+	}
+}
