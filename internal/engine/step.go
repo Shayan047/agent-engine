@@ -22,6 +22,7 @@ var ErrNonDeterminism = errors.New("engine: agent code does not match the run's 
 type Run struct {
 	pool    *pgxpool.Pool
 	ID      int64
+	fence   int64           // the claim's fencing token, shown on every save (0 = never claimed)
 	Input   json.RawMessage // what the run was started with, e.g. {"order_id": 123}
 	saved   []store.Event   // the run's StepCompleted events, in order
 	cursor  int             // how many Step calls this execution has made so far
@@ -100,7 +101,7 @@ func Step[T any](ctx context.Context, r *Run, name string, work func(ctx context
 	}
 	seq := r.lastSeq + 1
 	// A single write, so the pool is enough (no transaction needed).
-	if err := store.AppendEvent(ctx, r.pool, r.ID, seq, "StepCompleted",
+	if err := store.AppendEvent(ctx, r.pool, r.ID, r.fence, seq, "StepCompleted",
 		stepPayload{Name: name, Result: data}); err != nil {
 		return zero, err
 	}

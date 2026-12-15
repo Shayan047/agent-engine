@@ -42,7 +42,7 @@ func TestCrashInsideRefundRefundsOnce(t *testing.T) {
 	}
 
 	// Execution 1: Stripe refunds, then the "crash" before the save.
-	err = engine.Execute(ctx, pool, runID, Refund(RefundOptions{Stripe: stripe, CrashInside: "refund"}))
+	err = engine.Execute(ctx, pool, runID, 0, Refund(RefundOptions{Stripe: stripe, CrashInside: "refund"}))
 	if !errors.Is(err, ErrSimulatedCrash) {
 		t.Fatalf("execution 1: want the crash, got %v", err)
 	}
@@ -51,7 +51,7 @@ func TestCrashInsideRefundRefundsOnce(t *testing.T) {
 	}
 
 	// Execution 2 (as after a restart): the refund step runs AGAIN, same key.
-	if err := engine.Execute(ctx, pool, runID, Refund(RefundOptions{Stripe: stripe})); err != nil {
+	if err := engine.Execute(ctx, pool, runID, 0, Refund(RefundOptions{Stripe: stripe})); err != nil {
 		t.Fatalf("execution 2: %v", err)
 	}
 	if n, _ := stripe.RefundCount(ctx, order); n != 1 {

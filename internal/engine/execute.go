@@ -20,7 +20,11 @@ type AgentFunc func(ctx context.Context, r *Run) error
 //	no error          → RunCompleted, status "completed"
 //	ErrNonDeterminism → RunFailed,    status "failed"  (permanent: retrying fails the same way)
 //	any other error   → nothing; stays "running"       (temporary: a later execution retries)
-func Execute(ctx context.Context, pool *pgxpool.Pool, runID int64, agent AgentFunc) error {
+//
+// fence is the token from the worker's claim (0 for a run never claimed):
+// every save shows it, and once another worker has claimed the run, saves
+// fail with store.ErrFenced.
+func Execute(ctx context.Context, pool *pgxpool.Pool, runID, fence int64, agent AgentFunc) error {
 	status, err := store.RunStatus(ctx, pool, runID)
 	if err != nil {
 		return err
@@ -33,14 +37,15 @@ func Execute(ctx context.Context, pool *pgxpool.Pool, runID int64, agent AgentFu
 	if err != nil {
 		return err
 	}
+	r.fence = fence
 	agentErr := agent(ctx, r)
 
 	switch {
 	case agentErr == nil:
-		return finished(store.FinishRun(ctx, pool, runID, r.lastSeq+1, "completed", map[string]any{}))
+		return finished(store.FinishRun(ctx, pool, runID, fence, r.lastSeq+1, "completed", map[string]any{}))
 	case errors.Is(agentErr, ErrNonDeterminism):
 		reason := map[string]string{"reason": agentErr.Error()}
-		if err := store.FinishRun(ctx, pool, runID, r.lastSeq+1, "failed", reason); err != nil {
+		if err := store.FinishRun(ctx, pool, runID, fence, r.lastSeq+1, "failed", reason); err != nil {
 			return finished(err)
 		}
 		return agentErr

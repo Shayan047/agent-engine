@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -204,5 +205,45 @@ func TestExtendLeaseOnlyIfMine(t *testing.T) {
 	}
 	if ok, err := ExtendLease(ctx, pool, ids[0], "worker-a", time.Minute); err != nil || ok {
 		t.Errorf("non-owner's heartbeat: ok=%v err=%v, want false", ok, err)
+	}
+}
+
+// A claims (token n), freezes past its lease, and B claims (token n+1). A's
+// late save with its old token must be refused and leave nothing behind; B's
+// save with the current token goes in.
+func TestStaleFenceIsRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	agent, ids := newRuns(t, ctx, pool, 1)
+	mine := []string{agent}
+
+	a, ok, err := ClaimRun(ctx, pool, "worker-a", mine, 100*time.Millisecond)
+	if err != nil || !ok {
+		t.Fatalf("worker A got nothing: ok=%v err=%v", ok, err)
+	}
+	time.Sleep(200 * time.Millisecond) // A is frozen: its lease runs out
+	b, ok, err := ClaimRun(ctx, pool, "worker-b", mine, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("worker B could not take over: ok=%v err=%v", ok, err)
+	}
+	t.Logf("A holds token %d, B holds token %d", a.Fence, b.Fence)
+	if b.Fence != a.Fence+1 {
+		t.Fatalf("B's token = %d, want A's + 1 = %d", b.Fence, a.Fence+1)
+	}
+
+	// A wakes up and saves step #2 with its old token.
+	err = AppendEvent(ctx, pool, ids[0], a.Fence, 2, "StepCompleted", map[string]string{"decide": "deny"})
+	if !errors.Is(err, ErrFenced) {
+		t.Fatalf("A's stale save: err = %v, want ErrFenced", err)
+	}
+	// B saves step #2 with the current token: the place is still free.
+	if err := AppendEvent(ctx, pool, ids[0], b.Fence, 2, "StepCompleted", map[string]string{"decide": "approve"}); err != nil {
+		t.Fatalf("B's save: %v", err)
+	}
+	var saved string
+	pool.QueryRow(ctx, `SELECT payload->>'decide' FROM events WHERE run_id = $1 AND seq = 2`, ids[0]).Scan(&saved)
+	if saved != "approve" {
+		t.Errorf("step #2 = %q, want B's \"approve\"", saved)
 	}
 }

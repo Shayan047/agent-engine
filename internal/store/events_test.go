@@ -50,11 +50,11 @@ func TestAppendAndLoadHistory(t *testing.T) {
 	pool := testPool(t)
 	runID := newRun(t, pool)
 
-	if err := AppendEvent(ctx, pool, runID, 1, "RunStarted", map[string]any{}); err != nil {
+	if err := AppendEvent(ctx, pool, runID, 0, 1, "RunStarted", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
 	step := map[string]string{"step": "decide", "result": "approve"}
-	if err := AppendEvent(ctx, pool, runID, 2, "StepCompleted", step); err != nil {
+	if err := AppendEvent(ctx, pool, runID, 0, 2, "StepCompleted", step); err != nil {
 		t.Fatal(err)
 	}
 
@@ -82,7 +82,7 @@ func TestAppendEventConflict(t *testing.T) {
 	defer cancel()
 	pool := testPool(t)
 	runID := newRun(t, pool)
-	if err := AppendEvent(ctx, pool, runID, 1, "RunStarted", map[string]any{}); err != nil {
+	if err := AppendEvent(ctx, pool, runID, 0, 1, "RunStarted", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -93,7 +93,7 @@ func TestAppendEventConflict(t *testing.T) {
 		wg.Add(1)
 		go func(i int) { // each one runs at the same time as the others
 			defer wg.Done()
-			errs[i] = AppendEvent(ctx, pool, runID, 2, "StepCompleted",
+			errs[i] = AppendEvent(ctx, pool, runID, 0, 2, "StepCompleted",
 				map[string]int{"worker": i})
 		}(i)
 	}

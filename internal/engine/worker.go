@@ -69,7 +69,7 @@ func work(ctx context.Context, pool *pgxpool.Pool, agents Registry, cfg WorkerCo
 		close(hbDone)
 	}()
 
-	err := Execute(runCtx, pool, run.ID, agents[run.Agent])
+	err := Execute(runCtx, pool, run.ID, run.Fence, agents[run.Agent])
 
 	// Stop the heartbeat and WAIT until it has returned, before releasing:
 	// a tick landing after the release would push the lease forward again
@@ -85,9 +85,10 @@ func work(ctx context.Context, pool *pgxpool.Pool, agents Registry, cfg WorkerCo
 		// already finished by someone else: nothing to do
 	case errors.Is(err, ErrNonDeterminism):
 		logf("worker %s: run %d failed: %v", cfg.Name, run.ID, err)
-	case runCtx.Err() != nil && ctx.Err() == nil:
-		// Our button was pressed, not Ctrl+C: the lease was lost and another
-		// worker owns the run. Stop and move on; the release below changes nothing.
+	case errors.Is(err, store.ErrFenced), runCtx.Err() != nil && ctx.Err() == nil:
+		// Another worker owns the run now: either our heartbeat noticed (our
+		// button was pressed, not Ctrl+C), or a save was refused before it did
+		// (our token is stale). Stop and move on; the release changes nothing.
 		logf("worker %s: stopped run %d, it belongs to another worker now", cfg.Name, run.ID)
 	default:
 		// Temporary: the run stays "running". Free it after a pause, so this

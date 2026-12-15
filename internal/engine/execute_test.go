@@ -22,7 +22,7 @@ func TestExecuteCompletesOnce(t *testing.T) {
 		return err
 	}
 
-	if err := Execute(ctx, pool, runID, agent); err != nil {
+	if err := Execute(ctx, pool, runID, 0, agent); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ := store.RunStatus(ctx, pool, runID); s != "completed" {
@@ -34,7 +34,7 @@ func TestExecuteCompletesOnce(t *testing.T) {
 	}
 
 	// A finished run is refused; the agent code doesn't even start.
-	if err := Execute(ctx, pool, runID, agent); !errors.Is(err, ErrRunFinished) {
+	if err := Execute(ctx, pool, runID, 0, agent); !errors.Is(err, ErrRunFinished) {
 		t.Fatalf("second Execute: want ErrRunFinished, got %v", err)
 	}
 	if calls != 1 {
@@ -56,7 +56,7 @@ func TestExecuteTemporaryVsPermanentFailure(t *testing.T) {
 		_, err := Step(ctx, r, "email", func(context.Context, string) (bool, error) { return false, errMailDown })
 		return err
 	}
-	if err := Execute(ctx, pool, runID, oldCode); !errors.Is(err, errMailDown) {
+	if err := Execute(ctx, pool, runID, 0, oldCode); !errors.Is(err, errMailDown) {
 		t.Fatalf("want mail error, got %v", err)
 	}
 	if s, _ := store.RunStatus(ctx, pool, runID); s != "running" {
@@ -69,7 +69,7 @@ func TestExecuteTemporaryVsPermanentFailure(t *testing.T) {
 		_, err := Step(ctx, r, "fraud_check", func(context.Context, string) (string, error) { return "ok", nil })
 		return err
 	}
-	if err := Execute(ctx, pool, runID, newCode); !errors.Is(err, ErrNonDeterminism) {
+	if err := Execute(ctx, pool, runID, 0, newCode); !errors.Is(err, ErrNonDeterminism) {
 		t.Fatalf("want ErrNonDeterminism, got %v", err)
 	}
 	if s, _ := store.RunStatus(ctx, pool, runID); s != "failed" {

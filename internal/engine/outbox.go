@@ -16,7 +16,7 @@ import (
 //
 //	crash before COMMIT → neither exists → replay enqueues again → 1 row
 //	crash after COMMIT  → both exist     → replay skips the step  → 1 row
-//	stale worker        → its event hits ErrConflict → rollback takes its row too
+//	stale worker        → its event hits ErrConflict or ErrFenced → rollback takes its row too
 //
 // Returns the outbox row id (saved as the step's result). Delivery: chunk 2.7.
 func Enqueue(ctx context.Context, r *Run, name, kind string, payload any) (int64, error) {
@@ -43,7 +43,7 @@ func Enqueue(ctx context.Context, r *Run, name, kind string, payload any) (int64
 	seq := r.lastSeq + 1
 	// Rides on the same tx: if seq is taken (ErrConflict), we return, the
 	// deferred Rollback runs, and the outbox row above is never committed.
-	if err := store.AppendEvent(ctx, tx, r.ID, seq, "StepCompleted",
+	if err := store.AppendEvent(ctx, tx, r.ID, r.fence, seq, "StepCompleted",
 		stepPayload{Name: name, Result: data}); err != nil {
 		return 0, err
 	}

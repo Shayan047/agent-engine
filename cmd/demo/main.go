@@ -85,8 +85,14 @@ func main() {
 		if len(os.Args) == 4 && os.Args[3] == "--with-fraud-check" {
 			opts.FraudCheck = true // pretend a developer deployed changed agent code
 		}
+		// A hand-driven run isn't claimed: take its CURRENT token. (Meant for
+		// when no worker is running; a worker's claim would fence this out.)
+		var fence int64
+		if err := pool.QueryRow(ctx, `SELECT fence FROM runs WHERE id = $1`, runID).Scan(&fence); err != nil {
+			log.Fatal(err)
+		}
 		fmt.Printf("👷 executing run %d (process id %d)\n", runID, os.Getpid())
-		err = engine.Execute(ctx, pool, runID, agents.Refund(opts))
+		err = engine.Execute(ctx, pool, runID, fence, agents.Refund(opts))
 		if errors.Is(err, agents.ErrSimulatedCrash) {
 			os.Exit(1) // the process dies; the refund step was never saved
 		}

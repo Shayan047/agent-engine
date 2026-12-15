@@ -143,7 +143,7 @@ func TestAppendEventJoinsTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := AppendEvent(ctx, tx, runID, 1, "RunStarted", map[string]any{}); err != nil {
+	if err := AppendEvent(ctx, tx, runID, 0, 1, "RunStarted", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
 	tx.Rollback(ctx) // 💥 crash before COMMIT

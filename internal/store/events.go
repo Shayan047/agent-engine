@@ -17,6 +17,10 @@ import (
 // run. The caller's view of the history is stale: it must stop, not retry blindly.
 var ErrConflict = errors.New("store: event seq already taken by another writer")
 
+// ErrFenced means the run was claimed again since this writer claimed it: the
+// writer's fencing token is stale, so it no longer owns the run and may not save.
+var ErrFenced = errors.New("store: run was claimed by another worker (stale fencing token)")
+
 // DBTX is "anything that can run a write": both *pgxpool.Pool and pgx.Tx
 // have this exact Exec method, so either can be passed in. The CALLER decides:
 // pass the pool for a single write (saved immediately), or a transaction when
@@ -34,20 +38,29 @@ type Event struct {
 	CreatedAt time.Time
 }
 
-// AppendEvent saves event number seq for a run.
+// AppendEvent saves event number seq for a run, if fence is the run's
+// current fencing token (0 for a run that was never claimed).
 //
 // The caller passes seq = (number of events it has read) + 1. That is
 // optimistic concurrency: no lock up front; if two writers both think
 // they're writing #3, the (run_id, seq) primary key lets exactly one win.
-func AppendEvent(ctx context.Context, conn DBTX, runID int64, seq int, typ string, payload any) error {
+//
+// The fence check is part of the same INSERT, never a separate "is it still
+// mine?" query first (that answer could be stale by the time we insert).
+// FOR SHARE locks the run's row while we insert: a claim happening at the same
+// moment waits for us, or we wait for it and Postgres re-checks the fence on
+// the new row. A stale token matches no row → nothing inserted → ErrFenced.
+func AppendEvent(ctx context.Context, conn DBTX, runID, fence int64, seq int, typ string, payload any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("store: encode payload: %w", err)
 	}
 
-	_, err = conn.Exec(ctx,
-		`INSERT INTO events (run_id, seq, type, payload) VALUES ($1, $2, $3, $4)`,
-		runID, seq, typ, data)
+	tag, err := conn.Exec(ctx,
+		`INSERT INTO events (run_id, seq, type, payload)
+		 SELECT id, $2, $3, $4 FROM runs WHERE id = $1 AND fence = $5
+		 FOR SHARE`,
+		runID, seq, typ, data, fence)
 
 	// 23505 = unique_violation: someone else already wrote this (run_id, seq).
 	var pgErr *pgconn.PgError
@@ -56,6 +69,9 @@ func AppendEvent(ctx context.Context, conn DBTX, runID int64, seq int, typ strin
 	}
 	if err != nil {
 		return fmt.Errorf("store: append event: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: run %d, token %d", ErrFenced, runID, fence)
 	}
 	return nil
 }

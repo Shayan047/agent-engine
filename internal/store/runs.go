@@ -22,6 +22,7 @@ var ErrKeyReused = errors.New("store: idempotency key reused for a different req
 type RunRef struct {
 	ID    int64
 	Agent string
+	Fence int64 // this claim's fencing token: every save must show it (see AppendEvent)
 }
 
 // ReleaseRun ends worker's lease on a run early: the run becomes claimable
@@ -80,14 +81,15 @@ func ClaimRun(ctx context.Context, pool *pgxpool.Pool, worker string, agents []s
 	// now() is Postgres's clock, for setting AND checking the expiry. Workers'
 	// own clocks can disagree; with one clock there is nothing to disagree about.
 	err = pool.QueryRow(ctx,
-		`UPDATE runs SET claimed_by = $1, lease_expires_at = now() + $3::interval
+		`UPDATE runs SET claimed_by = $1, lease_expires_at = now() + $3::interval,
+		                 fence = fence + 1 -- a new token: the previous owner's is now stale
 		  WHERE id = (SELECT id FROM runs
 		               WHERE status = 'running' AND agent = ANY($2)
 		                 AND (claimed_by IS NULL OR lease_expires_at < now())
 		               ORDER BY id LIMIT 1
 		               FOR UPDATE SKIP LOCKED)
-		 RETURNING id, agent`,
-		worker, agents, lease).Scan(&run.ID, &run.Agent)
+		 RETURNING id, agent, fence`,
+		worker, agents, lease).Scan(&run.ID, &run.Agent, &run.Fence)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RunRef{}, false, nil // every run is finished, claimed or locked
 	}
@@ -160,7 +162,7 @@ func StartRun(ctx context.Context, pool *pgxpool.Pool, key, agent string, input 
 
 	// Write 2: event #1. We pass tx (not pool), so this write rides on the
 	// same transaction and becomes visible only together with write 1.
-	if err := AppendEvent(ctx, tx, runID, 1, "RunStarted", input); err != nil {
+	if err := AppendEvent(ctx, tx, runID, 0, 1, "RunStarted", input); err != nil {
 		return 0, err
 	}
 
@@ -184,7 +186,7 @@ func RunStatus(ctx context.Context, pool *pgxpool.Pool, runID int64) (string, er
 // transaction, so the diary (events) and the quick-lookup summary (status)
 // can never disagree. status is "completed" (event RunCompleted) or
 // "failed" (event RunFailed). seq is the next free event number.
-func FinishRun(ctx context.Context, pool *pgxpool.Pool, runID int64, seq int, status string, payload any) error {
+func FinishRun(ctx context.Context, pool *pgxpool.Pool, runID, fence int64, seq int, status string, payload any) error {
 	eventType := map[string]string{"completed": "RunCompleted", "failed": "RunFailed"}[status]
 	if eventType == "" {
 		return fmt.Errorf("store: finish run: bad status %q", status)
@@ -196,7 +198,7 @@ func FinishRun(ctx context.Context, pool *pgxpool.Pool, runID int64, seq int, st
 	}
 	defer tx.Rollback(ctx)
 
-	if err := AppendEvent(ctx, tx, runID, seq, eventType, payload); err != nil {
+	if err := AppendEvent(ctx, tx, runID, fence, seq, eventType, payload); err != nil {
 		return err
 	}
 	// "AND status = 'running'": a run can only be finished once.
