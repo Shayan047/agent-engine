@@ -249,6 +249,47 @@ one takes over.
   order id is the shop's number, which tests have to make up. Fixed: tests take order ids from a
   Postgres sequence (`testutil.UniqueID`); 3 full runs green.
 
+### Flaky test fix — `b9a846c`
+
+- Tests made up order ids from the clock; this Windows clock only jumps every ~0.5 ms, so two
+  test programs got the same order. Now they take a number from a Postgres sequence
+  (`testutil.UniqueID`). I asked for a scenario first, and whether real life has the same
+  problem (no: the shop numbers its orders; but "now" is never a unique id).
+
+### 3.7 Fencing tokens — `c661324`
+
+- **Claude built:** a `fence` counter on `runs` (migration 007). Every claim adds 1 and hands
+  out the new number. `AppendEvent` inserts only if the run's fence still equals the writer's
+  token, checked inside the same `INSERT … SELECT … FOR SHARE`; otherwise nothing is written
+  and it returns `ErrFenced`. The token travels claim → `Execute` → `Run` → every save, so step
+  saves, outbox steps and finishing the run are all fenced. The worker treats `ErrFenced` like a
+  lost lease.
+- **What I asked:**
+  - Before 3.7: "If A's approve was saved, won't B skip the LLM call?" → yes; the danger is a race
+    on the same step where the stale worker saves first.
+  - "What is one type name?" (`runID, fence int64`) → shorthand for two `int64` parameters.
+  - "A run finished at token 3, a new run is claimed: token 1 or 4?" → 1: the counter belongs to
+    each run.
+- **Tested / demoed:**
+  - Before coding, the SQL was tried on Postgres with a claim at the same moment: A's save waited
+    for B's claim, re-checked the fence and inserted nothing.
+  - A claims (token 1), freezes, B claims (token 2): A's save → `ErrFenced`; B's save of the same
+    step #2 goes in; "approve" is stored.
+  - Broken on purpose (fence check removed): A's stale save was accepted (test fails).
+- **Predictions:** tokens 0 and 1 ⚠️ (1 and 2: a claim adds 1 first, 0 = never claimed; "B = A
+  + 1" was right); A refused, B accepted ✅; "approve" stored, and in 3.6 A's "deny" would have
+  won ✅.
+- **Quiz:**
+  1. Fence vs `claimed_by = me` ⚠️: I saw that the same worker getting the run back is the
+     problem but couldn't build the case; with one worker per name, the name check does work.
+     The case: a restarted Kubernetes pod keeps its name while the old copy is cut off but alive.
+  2. A frozen inside the Stripe call ⚠️: said the fence stops A's refund. It stops A's SAVE; the
+     refund request had already gone out, and the key makes it count once. Then said it right:
+     fencing doesn't stop the request from being sent again.
+  3. Review, who does what for a temporary email error ⚠️: Step → Execute keeps it running ✅;
+     left out that `work` releases with a pause, and that `ClaimRun` finds the run again and
+     replay skips decide and refund.
+
 ## Cases covered so far
 
 - Several workers claiming at the same instant: every run goes to exactly one of them.
@@ -263,18 +304,27 @@ one takes over.
 - A run longer than its lease: heartbeats keep it with its worker; a crash still frees it
   within one lease.
 - A worker that finds out it lost the run stops working on it, and goes on to other runs.
+- A woken-up worker can't write to a run that was taken over, not even before its heartbeat
+  notices: its saves are refused by the database (fencing tokens).
 
 ## Cases still open
 
 - A worker that **freezes** while holding the migration lock: the others wait with no time limit.
-- **The gap**: a worker that wakes up after losing its run only finds out at its next beat
-  (up to Lease/3). Until then it can still save a step, and the real owner has to follow it.
+- Calls to the **outside world** from a worker that lost its run still go out (fencing only
+  guards our own writes); they're safe only where the receiver has idempotency keys.
 - A call that **hangs forever** (no timeout): the heartbeats keep the run's lease alive and
   nobody ever takes it over.
 - **Two senders** deliver the same outbox row twice: seen in the 3.4 demo, every email arrived twice.
 - Everything listed as open at the end of stage 2, except the migration race.
 
 ## Weak areas: what I misunderstood → what made it click
+
+- **Why a counter beats a name.** With one worker per name, `claimed_by` looks enough; the case
+  is a name that comes back (restarted pod) while the old copy is still alive. (3.7 Q1)
+- **What fencing protects.** I first said it stops A's refund; it only refuses A's save. Outside
+  calls are made safe by keys. (3.7 Q2)
+- **Who does what (old, from stage 1).** Still leave out steps: who releases (`work`), who finds
+  the run again (`ClaimRun`), who skips finished steps (replay in `Step`). (3.7 Q3)
 
 - **An advisory lock stops only those who ask for it.** I expected the holder to block everything
   B does in the database. Clicked with the "in use" sign on a meeting-room door.
@@ -326,6 +376,8 @@ one takes over.
   once, so a broken run can't starve the others.
 - Heartbeats from their own goroutine every Lease/3, instead of extending the lease after each
   step; stop and wait for the heartbeat before releasing.
+- A fencing counter checked inside the INSERT (with FOR SHARE), instead of a name check or a
+  separate "still mine?" query; the token comes from the claim, never re-read later.
 - A run ctx per run, cancelled by the heartbeat on a lost lease, instead of cancelling the
   worker's ctx; `Step` checks it itself instead of trusting each step's work to.
 - Claims expire (leases) instead of waiting for their owner to give them back; the expiry uses
