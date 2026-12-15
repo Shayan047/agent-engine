@@ -229,10 +229,11 @@ one takes over.
 - **Quiz:**
   1. Cancel the worker's ctx instead of a run ctx ✅: the whole worker shuts down and stays
      down; a run ctx stops one run and the worker takes the next.
-  2. A saves step #2 in the gap, before its next beat ⚠️. Right: A's save wins, B's is refused by
+  2. A saves step #2 in the gap, before its next beat ✅ (first graded ⚠️, a misread on Claude's
+     side). Right: A's save wins, B's is refused by
      `(run_id, seq)`, and B's Stripe repeat is harmless. I meant that the run finishes later when
-     it's claimed again, but said it starts from the start: it replays #1 and #2 from the diary
-     and only the email runs live. What is really wrong: a worker that no longer owns the run
+     it's claimed again and goes through the diary from the top again (replay: #1 and #2 are only
+     read, the email runs live). Claude first read "from the start" as "redone". What is really wrong: a worker that no longer owns the run
      wrote the diary (→ 3.7).
   - Follow-up I asked: "If A's approve is saved, won't B skip the LLM call?" → yes; the problem
     is a race where both are on the same step and neither has saved: the stale worker's answer
@@ -293,9 +294,6 @@ one takes over.
 - **When the takeover happens.** I first said 1 s after the crash; it's when the lease runs out.
   Clicked when I watched the slow demo with a 25 s lease.
 
-- **A conflict doesn't end the run.** I thought both workers stop after a clash and the run never
-  finishes. The loser's conflict is a temporary error: it claims again, replays and finishes.
-  (3.6 Q2)
 
 ## Strong areas
 
