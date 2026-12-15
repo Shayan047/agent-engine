@@ -290,6 +290,35 @@ one takes over.
      left out that `work` releases with a pause, and that `ClaimRun` finds the run again and
      replay skips decide and refund.
 
+### 3.8 Safe senders — `2d3b8f4`
+
+- **Claude built:** a `claimed_until` column on `outbox` (migration 008) and `ClaimOutbox`, which
+  claims up to 50 unsent, unclaimed rows in one statement (`FOR UPDATE SKIP LOCKED`) for LEASE.
+  `SendPending` claims instead of just reading; deliver-then-mark is unchanged.
+- **What I asked:**
+  - "Will we add heartbeats here too?" → no: a pass takes milliseconds to seconds, far below the
+    30 s claim, so a fixed claim is enough (the 3.3 rule). No fence either: a duplicate email is
+    limited and carries a message id.
+  - Worked out myself that a pass slower than the claim makes some emails go out twice, but not
+    once per worker ✅; Claude added that only the not-yet-marked tail is at risk.
+- **Tested / demoed:**
+  - Two senders, 20 emails, started together: one sender claimed all 20 (batch of 50), each
+    delivered once.
+  - Broken on purpose (claims ignored): both delivered all 20, every email twice, like my 3.4 demo.
+  - Chaos test: 7 kills, 10 runs, money moved 10 times, 11 deliveries for 10 emails (1 expected
+    crash-repeat, no two-sender duplicates).
+- **Predictions:** 20/0 split ✅, but I said the other sender "waits and then re-checks" ⚠️: that's
+  plain FOR UPDATE; SKIP LOCKED skips at once (a weak spot coming back). Later passes find
+  nothing ✅. A crashed claimer's emails go out when `claimed_until < now()` ✅.
+- **Quiz:**
+  1. One dedicated sender instead of claims ✅: simpler, but a single point of failure (crash →
+     emails wait, freeze → delayed). Missed: it still repeats on a crash between deliver and mark.
+  2. Provider down for 5 minutes ⚠️: nothing lost ✅, but I said the 49 untried emails are retried
+     next pass. They stay claimed until the claim expires, so they wait up to 30 s longer than
+     the outage.
+  3. Review, a claim blocks its own owner ✅ (a 3.2 weak spot): the restarted `worker-a` isn't
+     NULL, so it never gets run 1 back; "stuck" rather than "lost", the diary is intact.
+
 ## Cases covered so far
 
 - Several workers claiming at the same instant: every run goes to exactly one of them.
@@ -304,6 +333,8 @@ one takes over.
 - A run longer than its lease: heartbeats keep it with its worker; a crash still frees it
   within one lease.
 - A worker that finds out it lost the run stops working on it, and goes on to other runs.
+- Several senders running side by side: each email is delivered by one of them; a crashed
+  sender's emails come back when its claim expires.
 - A woken-up worker can't write to a run that was taken over, not even before its heartbeat
   notices: its saves are refused by the database (fencing tokens).
 
@@ -314,10 +345,17 @@ one takes over.
   guards our own writes); they're safe only where the receiver has idempotency keys.
 - A call that **hangs forever** (no timeout): the heartbeats keep the run's lease alive and
   nobody ever takes it over.
-- **Two senders** deliver the same outbox row twice: seen in the 3.4 demo, every email arrived twice.
+- A **failed sender pass** keeps its untried emails claimed until the claim expires: up to 30 s
+  extra delay after an outage.
+- A sender pass **slower than its claim**: the unmarked tail can be delivered twice.
 - Everything listed as open at the end of stage 2, except the migration race.
 
 ## Weak areas: what I misunderstood → what made it click
+
+- **SKIP LOCKED came back.** In the 3.8 prediction I said the other sender waits and re-checks;
+  that's plain FOR UPDATE. SKIP LOCKED never waits.
+- **A failed pass leaves its rows claimed.** I assumed the next pass retries them; they wait for
+  the claim to expire. (3.8 Q2)
 
 - **Why a counter beats a name.** With one worker per name, `claimed_by` looks enough; the case
   is a name that comes back (restarted pod) while the old copy is still alive. (3.7 Q1)
@@ -378,6 +416,8 @@ one takes over.
   once, so a broken run can't starve the others.
 - Heartbeats from their own goroutine every Lease/3, instead of extending the lease after each
   step; stop and wait for the heartbeat before releasing.
+- Senders claim batches of outbox rows (SKIP LOCKED + an expiring claim of LEASE), instead of
+  one dedicated sender; no heartbeats or fence for emails.
 - A fencing counter checked inside the INSERT (with FOR SHARE), instead of a name check or a
   separate "still mine?" query; the token comes from the claim, never re-read later.
 - A run ctx per run, cancelled by the heartbeat on a lost lease, instead of cancelling the
