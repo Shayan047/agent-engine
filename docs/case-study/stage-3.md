@@ -321,6 +321,8 @@ one takes over.
 
 - **Why a counter beats a name.** With one worker per name, `claimed_by` looks enough; the case
   is a name that comes back (restarted pod) while the old copy is still alive. (3.7 Q1)
+  Clicked with a minute-by-minute story (cable cut, new pod with the same name, old copy wakes
+  up): "a copy brings back the same worker, so it's two workers at the same moment".
 - **What fencing protects.** I first said it stops A's refund; it only refuses A's save. Outside
   calls are made safe by keys. (3.7 Q2)
 - **Who does what (old, from stage 1).** Still leave out steps: who releases (`work`), who finds
