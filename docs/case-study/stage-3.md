@@ -230,9 +230,13 @@ one takes over.
   1. Cancel the worker's ctx instead of a run ctx ✅: the whole worker shuts down and stays
      down; a run ctx stops one run and the worker takes the next.
   2. A saves step #2 in the gap, before its next beat ⚠️. Right: A's save wins, B's is refused by
-     `(run_id, seq)`, and B's Stripe repeat is harmless. Wrong: "both stop and the run never
-     finishes". B's conflict is a temporary error: B claims again, replays A's #2 and finishes.
-     What is really wrong: a worker that no longer owns the run wrote the diary (→ 3.7).
+     `(run_id, seq)`, and B's Stripe repeat is harmless. I meant that the run finishes later when
+     it's claimed again, but said it starts from the start: it replays #1 and #2 from the diary
+     and only the email runs live. What is really wrong: a worker that no longer owns the run
+     wrote the diary (→ 3.7).
+  - Follow-up I asked: "If A's approve is saved, won't B skip the LLM call?" → yes; the problem
+    is a race where both are on the same step and neither has saved: the stale worker's answer
+    can win, and the owner's is thrown away.
   3. Review, why plain `FOR UPDATE` doesn't go stale but "check, then lock" did ✅ (two weak
      spots answered together): Postgres checks again after the wait; our migration code didn't.
 - **Found while committing:** the fake Stripe test failed once ("money moved 2 times"), while
