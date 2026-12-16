@@ -52,3 +52,32 @@ and wait for outside signals without holding a worker.
      retry adds load on Stripe. I asked whether later chunks solve this (yes, partly: 4.3–4.4).
   3. Review: A frozen, B took over, A wakes up and saves ✅: the old fence token refuses the
      save; money moves once because of the key, a different mechanism.
+  - After the quiz I didn't understand worker ctx / run ctx / workCtx at all; asked for a
+    step-by-step walk from "a worker gets a run". Claude explained them as three stop buttons
+    (worker → run → step; pressing one presses everything below, never above). Claude also
+    corrected the notes: in `main.go` the worker ctx is `context.Background()`, nobody presses
+    it (Ctrl+C just kills the program); tests press it.
+  - "So after a timeout the same worker retries from exactly there?" ⚠️ → no: the run is
+    released with a pause, any worker claims it, re-runs from the top and replays the saved
+    steps; it only *looks* like "from there".
+  - "And if the run ctx is pressed instead?" → same in Execute; `work` sees the lease was lost,
+    walks away with no pause, and the new owner continues.
+
+### 4.2 Failures go in the diary — `8783fe6`
+
+- **Claude built:** a failed attempt writes `StepFailed {name, attempt, error}` through the
+  same fenced `AppendEvent` (`recordFailure`); `Resume` counts them since the last
+  `StepCompleted`; replay ignores them. Nothing recorded for a lost lease / shutdown.
+- **What I asked:** "a new row for every failed attempt, and counting them tells us when to stop
+  at the limit?" ✅ (count is per step; can be too low, never too high). "A step fails when the
+  third party errors, not when the worker crashes?" ✅ mostly: ANY error from the work counts
+  (Stripe, our timeout, a bug); a crash or a lost lease isn't recorded.
+- **Test:** `TestFailedAttemptsAreCounted` — Stripe down twice (each a fresh Resume), works on
+  attempt 3, a 4th execution replays without calling Stripe, an email step cut off by a lost
+  lease. Diary: `RunStarted StepFailed StepFailed StepCompleted`; Resume counted 2.
+- **Predictions:** count 2 ✅; no row for the lost lease ✅; the diary ❌ at first: I predicted
+  the whole agent (LLM step, email, RunCompleted). I pushed back: Claude's description never
+  said there was no LLM step. Without it, my answer still had "email queued" (contradicting my
+  own "no row") and RunCompleted (only Execute writes it). Re-answered right. Agreed rule: when
+  a test runs only part of the agent, Claude says which steps exist and whether Execute runs.
+- **Stopped for the day** before the code review and quiz; the quiz is tomorrow's warm-up.

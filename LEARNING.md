@@ -2,8 +2,9 @@
 
 ## Where we are
 - Stage: 4 — Retries, timeouts, durable timers, signals (started 2026-12-16; plan 4.1–4.12 OK'd)
-- Last: 4.1 step timeouts (da33129)
-- Next: 4.2 failures go in the diary (`StepFailed` event with the attempt number)
+- Last: 4.2 failures go in the diary (8783fe6), built + tested; code review and quiz NOT done yet
+- Next session: warm-up = the 4.2 quiz below (Shayan's choice, instead of the usual 2 weak-spot questions), after he confirms he reviewed `step.go → recordFailure` + `Resume`. Then 4.3 backoff with jitter
+- 4.2 quiz to ask: (1) why count failures from StepFailed events in the diary instead of an `attempts` column on `runs`? (2) what if a step crashes the worker EVERY time (e.g. a huge reply → out of memory): what does the count say after 50 crashes, and what happens to the run? (3) review L0: work finishes at 2:59.9 of 3:00, save on `workCtx` vs the run ctx
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
@@ -133,11 +134,15 @@
 - **A timeout only stops work that listens** — Go can't kill a goroutine; a client that ignores ctx still hangs. A late *successful* result is still saved (the fence protects the save)
 - **Child ctx, parent save** — three buttons, one per level: worker ctx (`main.go`: `context.Background()`, nobody presses it; tests do) → run ctx (`work`, the heartbeat presses it on a lost lease) → `workCtx` (`Step`, a timer presses it at the limit). Pressing one presses everything BELOW it, never above. Inside `Step`, `ctx` IS the run ctx ("parent" = one level up). `workCtx` is a child of the run ctx (a lost lease still stops the work); cancelling the child never touches the parent or the worker. The save uses the parent ctx: on the nearly expired `workCtx` the save itself could be cut off → good result thrown away → LLM called again
 - **Our timeout vs the parent's** — `ErrStepTimeout` only when `workCtx` hit ITS deadline and the parent is fine; a lost lease / Ctrl+C stays a plain cancel
+- **What happens after a timeout** — the worker does NOT retry on the spot: Step → ErrStepTimeout → Execute leaves the run running → `work` RELEASES it with the PollEvery pause → any worker (maybe the same) claims it → re-runs the code from the top, replays saved steps, redoes the timed-out one. Run ctx pressed instead (lease lost): same in Execute, but `work` sees `runCtx` pressed → "belongs to another worker", no pause, next run at once; B already owns it
+- **StepFailed notes (4.2)** — a step whose work returns an error (3rd-party error, our timeout, any error) saves `StepFailed {name, attempt, error}`, then returns the error. `Resume` counts them since the last `StepCompleted` (`r.failures`; a success resets to 0); replay ignores them (matches finished steps only). Lets 4.3/4.4 know "this is attempt 4" after a crash or a worker change — `internal/engine/step.go → recordFailure, Resume`
+- **What is NOT counted** — a crash (a dead process writes nothing) and a lost lease / shutdown (ctx pressed: not the step's fault). Writing the note can fail too (DB down). So the count is only ever too LOW (one extra retry), never too high. If the note's save fails, both errors are kept (worker must still see `ErrFenced`)
 - **Functional options** — `opts ...StepOption` (zero or more extra args, a slice inside); each option is a small func that changes the config, so old `Step` calls compile unchanged
 
 ## Why we chose this
 - **Per-step timeouts (`engine.Timeout`) instead of one global limit** — steps differ: 30s is fine for Stripe and cuts off healthy LLM calls (paid twice, or never finishing); a global limit big enough for the LLM lets a hung Stripe call hold the run for minutes.
 - **The engine applies the timeout in `Step` instead of leaving it to each step's work** — the agent developer would forget it on some call; one place guarantees every step has a limit (same reasoning as Step checking ctx itself).
+- **Failed attempts as diary events instead of a counter in the worker's memory** — memory dies with the worker (crash, takeover), so every new worker would think it's attempt 1 and a retry limit could never trigger. Events also keep each error for debugging and go through the same fenced write.
 - **Save with the parent ctx instead of `workCtx`** — the limit is for the work, not our own save: a result that arrives just in time would have its save cut off and be thrown away.
 - **`duplicates ≤ kills` instead of `duplicates == 0`** — deliver-then-mark means a kill between the two legitimately repeats ONE email. `== 0` fails at random (flaky → people ignore it), and the "fix" that makes it pass is mark-first = at-most-once = lost emails. `≤ kills` allows what the design promises and still catches senders that duplicate on every email.
 - **Claims so every worker can send, instead of one dedicated sender program** — one sender is simpler (no claims), but it's a single point of failure: crashed → emails wait until someone restarts it, frozen → delayed, and throughput is one process. It still duplicates on a crash between deliver and mark.
@@ -196,6 +201,7 @@
 - **Docker Postgres for tests instead of mocks** — the engine's correctness depends on real Postgres behavior (transactions, constraints); a mock would hide exactly the bugs we care about.
 
 ## Code to know
+- `internal/engine/step.go → recordFailure (4.2)` — `ctx.Err() != nil` → record nothing; else `AppendEvent(…, lastSeq+1, "StepFailed", {name, attempt: failures+1, error})`; on success bump `lastSeq` and `failures`; a failed note → both errors joined.
 - `internal/engine/step.go → Step (timeout, 4.1)` — `workCtx, cancel := WithTimeout(ctx, cfg.timeout)` → work(workCtx) → `cancel()` → if `workCtx` hit its deadline and `ctx` is fine → wrap as `ErrStepTimeout`; the save uses `ctx`.
 - `internal/store/runs.go → ClaimRun (lease)` — sets `lease_expires_at = now() + lease`; a run is claimable if `claimed_by IS NULL OR lease_expires_at < now()`. Migration 006 adds the column.
 - `internal/store/runs.go → ClaimRun` — inner SELECT picks and locks the oldest unfinished, unclaimed run of our agents (skipping locked ones); outer UPDATE writes our name; RETURNING hands it back. No row = nothing to claim (`ok=false`), not an error.
