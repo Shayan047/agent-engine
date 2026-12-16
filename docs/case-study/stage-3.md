@@ -319,6 +319,43 @@ one takes over.
   3. Review, a claim blocks its own owner ✅ (a 3.2 weak spot): the restarted `worker-a` isn't
      NULL, so it never gets run 1 back; "stuck" rather than "lost", the diary is intact.
 
+### 3.9 Chaos with 3 workers — `4350924`
+
+- **Claude built:** the chaos test runs a crew of 3 real worker programs over 30 refund runs.
+  Every 150–600 ms a random one is killed and a replacement started; afterwards the crew finishes
+  in peace. Same invariants, plus `duplicate emails ≤ kills`.
+- **What came up:**
+  - With 10 runs the crew finished in about a second and most kills hit idle workers (0–2
+    takeovers): the stage 2 lesson again. Raised to 30 runs: 4–7 takeovers per run.
+  - Before the chunk I asked how a pass works ("is a pass a retry?") → a pass is one round of the
+    sender loop, every second, forever; a retry happens to happen in a later pass. And "after a
+    claim expires, does A get the emails back?" → no memory of A: whoever's pass comes first.
+- **Tested / demoed:**
+
+  | Run | Kills | Takeovers | Stripe → money | Emails queued → delivered |
+  |---|---|---|---|---|
+  | Claude 1 | 11 | 7 | 30 → 30 | 30 → 31 |
+  | Claude 2 | 7 | 4 | 32 → 30 | 30 → 30 |
+  | Claude 3 | 9 | 6 | 30 → 30 | 30 → 30 |
+  | Mine | 7 | 4 | 32 → 30 | 30 → 30 |
+  | Broken (senders ignore claims) | 8 | 4 | 31 → 30 | 30 → 87: "57 duplicates for 8 kills" ❌ |
+
+- **Predictions:** 3 of 3 right: money exactly 30, Stripe can be more (crash after the refund,
+  before the save; the key makes the repeat harmless); at most one duplicate per kill, from a
+  kill between deliver and mark; more claims than runs because killed workers' runs are claimed
+  again.
+- **Paused** after the predictions (2026-12-15); the quiz was my warm-up the next day.
+- **Quiz:**
+  1. `≤ kills` vs `== 0` ⚠️: right that the design is at-least-once; missed that `== 0` would be
+     flaky and that the change making it pass is mark-first, which loses emails.
+  2. Fence check deleted: would chaos catch it? ✅ No: a killed worker never writes again, so no
+     stale writer exists; it needs a freeze, which Windows can't do simply.
+  3. Review, SKIP LOCKED with two senders at once ✅ (a weak spot that came back in 3.8): B skips
+     A's locked rows immediately and delivers nothing (or other rows if there are more).
+- **Process slip (Claude):** twice a chunk was committed right after a test run whose FAIL was
+  hidden by a shell pipe, both times because Docker wasn't running. The code was fine (re-run
+  green afterwards); since then tests and commit are separate steps.
+
 ## Cases covered so far
 
 - Several workers claiming at the same instant: every run goes to exactly one of them.
@@ -333,6 +370,8 @@ one takes over.
 - A run longer than its lease: heartbeats keep it with its worker; a crash still frees it
   within one lease.
 - A worker that finds out it lost the run stops working on it, and goes on to other runs.
+- Three workers killed and replaced at random while sharing 30 runs and the outbox: every run
+  completes, money moves once per order, no email is lost, duplicates only from kills.
 - Several senders running side by side: each email is delivered by one of them; a crashed
   sender's emails come back when its claim expires.
 - A woken-up worker can't write to a run that was taken over, not even before its heartbeat
@@ -345,12 +384,17 @@ one takes over.
   guards our own writes); they're safe only where the receiver has idempotency keys.
 - A call that **hangs forever** (no timeout): the heartbeats keep the run's lease alive and
   nobody ever takes it over.
+- A **frozen** worker in the chaos test: kills can't create a live stale writer, so fencing is only
+  covered by its unit test (a freeze needs SIGSTOP or an injected pause).
 - A **failed sender pass** keeps its untried emails claimed until the claim expires: up to 30 s
   extra delay after an outage.
 - A sender pass **slower than its claim**: the unmarked tail can be delivered twice.
 - Everything listed as open at the end of stage 2, except the migration race.
 
 ## Weak areas: what I misunderstood → what made it click
+
+- **Why `duplicates ≤ kills`.** I knew we're at-least-once but not why `== 0` is a bad check: it
+  would fail at random, and making it pass means mark-first, which loses emails. (3.9 Q1)
 
 - **SKIP LOCKED came back.** In the 3.8 prediction I said the other sender waits and re-checks;
   that's plain FOR UPDATE. SKIP LOCKED never waits.
@@ -390,6 +434,8 @@ one takes over.
 
 ## Strong areas
 
+- 3.9: predictions 3 of 3, and saw on my own that a kill-only chaos test can't catch a missing
+  fence check (it needs a freeze).
 - 3.6: two old weak spots answered together (stale check vs FOR UPDATE's re-check), and saw that
   cancelling the worker's ctx would take a healthy worker down.
 - 3.5: quiz 3 of 3 and predictions 3 of 3. Saw on my own that a heartbeat can't tell a hung call
