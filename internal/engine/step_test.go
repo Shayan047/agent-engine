@@ -137,10 +137,11 @@ func TestReplaySkipsFinishedSteps(t *testing.T) {
 		t.Fatalf("got %q %+v, want saved answers", decision, refund)
 	}
 
-	// Diary: RunStarted, decide, refund, email. Nothing duplicated.
+	// Diary: RunStarted, decide, refund, the email's failed attempt (4.2), email.
+	// Nothing duplicated.
 	history, _ := store.LoadHistory(ctx, pool, runID)
-	if len(history) != 4 {
-		t.Fatalf("history has %d events, want 4", len(history))
+	if len(history) != 5 || history[3].Type != "StepFailed" {
+		t.Fatalf("history has %d events, want 5 (4th = StepFailed)", len(history))
 	}
 }
 
@@ -263,8 +264,9 @@ func TestStepTimeoutCutsOffHungWork(t *testing.T) {
 	if took > 2*time.Second {
 		t.Fatalf("Step took %s: the timeout didn't cut the work off", took)
 	}
-	if history, _ := store.LoadHistory(ctx, pool, runID); len(history) != 1 {
-		t.Fatalf("want only RunStarted saved, got %d events", len(history))
+	// No result saved: only RunStarted + the failed attempt's note (4.2).
+	if history, _ := store.LoadHistory(ctx, pool, runID); len(history) != 2 || history[1].Type != "StepFailed" {
+		t.Fatalf("want RunStarted + StepFailed, got %d events", len(history))
 	}
 
 	// Execution 2: Stripe answers in time → the step is saved.
@@ -280,7 +282,79 @@ func TestStepTimeoutCutsOffHungWork(t *testing.T) {
 	if keys[0] != keys[1] {
 		t.Fatalf("retry used a different key: %v", keys)
 	}
-	if history, _ := store.LoadHistory(ctx, pool, runID); len(history) != 2 {
-		t.Fatalf("want RunStarted + StepCompleted, got %d events", len(history))
+	if history, _ := store.LoadHistory(ctx, pool, runID); len(history) != 3 || history[2].Type != "StepCompleted" {
+		t.Fatalf("want RunStarted + StepFailed + StepCompleted, got %d events", len(history))
+	}
+}
+
+// Every failed attempt leaves a StepFailed note, so a NEW execution (another
+// worker, after a crash) knows how many times this step has failed. A success
+// starts the count again, and the notes never get in the way of replay.
+func TestFailedAttemptsAreCounted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool := testPool(t)
+
+	runID, err := store.StartRun(ctx, pool, uniqueKey(t), "refund", map[string]int{"order_id": 123})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripeDown := errors.New("stripe: 503 service unavailable")
+	calls := 0
+	refund := func(fail bool) func(context.Context, string) (string, error) {
+		return func(context.Context, string) (string, error) {
+			calls++
+			if fail {
+				return "", stripeDown
+			}
+			return "re_1", nil
+		}
+	}
+
+	// Executions 1 and 2: Stripe is down. Each is a fresh Resume, like a new worker.
+	for want := 0; want < 2; want++ {
+		r, _ := Resume(ctx, pool, runID)
+		if r.failures != want {
+			t.Fatalf("before attempt %d: Resume counted %d failures, want %d", want+1, r.failures, want)
+		}
+		if _, err := Step(ctx, r, "refund", refund(true)); !errors.Is(err, stripeDown) {
+			t.Fatalf("attempt %d: want stripeDown, got %v", want+1, err)
+		}
+	}
+
+	// Execution 3: knows it's attempt 3; Stripe is back.
+	r3, _ := Resume(ctx, pool, runID)
+	t.Logf("execution 3: Resume counted %d failed attempts", r3.failures)
+	if r3.failures != 2 {
+		t.Fatalf("want 2 failures, got %d", r3.failures)
+	}
+	if got, err := Step(ctx, r3, "refund", refund(false)); err != nil || got != "re_1" {
+		t.Fatalf("attempt 3: got %q, %v", got, err)
+	}
+
+	// Execution 4: the step is replayed (no call), the count starts again at 0.
+	r4, _ := Resume(ctx, pool, runID)
+	if got, err := Step(ctx, r4, "refund", refund(true)); err != nil || got != "re_1" {
+		t.Fatalf("replay: got %q, %v", got, err)
+	}
+	if r4.failures != 0 || calls != 3 {
+		t.Fatalf("failures=%d calls=%d, want 0 and 3", r4.failures, calls)
+	}
+
+	// A lost lease (ctx pressed during the work) is not the step's fault: no note.
+	runCtx, stopRun := context.WithCancel(ctx)
+	_, _ = Step(runCtx, r4, "email", func(ctx context.Context, _ string) (bool, error) {
+		stopRun() // the heartbeat presses the run's button mid-call
+		return false, ctx.Err()
+	})
+
+	history, _ := store.LoadHistory(ctx, pool, runID)
+	var types []string
+	for _, ev := range history {
+		types = append(types, ev.Type)
+	}
+	t.Logf("diary: %v", types)
+	if want := "[RunStarted StepFailed StepFailed StepCompleted]"; fmt.Sprint(types) != want {
+		t.Fatalf("diary = %v, want %s", types, want)
 	}
 }

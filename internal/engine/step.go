@@ -44,19 +44,28 @@ func Timeout(d time.Duration) StepOption {
 // Run is ONE execution of an agent's code for a run. After a crash, a new
 // Run is made for the same run id; it starts from the top of the agent code.
 type Run struct {
-	pool    *pgxpool.Pool
-	ID      int64
-	fence   int64           // the claim's fencing token, shown on every save (0 = never claimed)
-	Input   json.RawMessage // what the run was started with, e.g. {"order_id": 123}
-	saved   []store.Event   // the run's StepCompleted events, in order
-	cursor  int             // how many Step calls this execution has made so far
-	lastSeq int             // highest event seq in the diary; next save is lastSeq+1
+	pool     *pgxpool.Pool
+	ID       int64
+	fence    int64           // the claim's fencing token, shown on every save (0 = never claimed)
+	Input    json.RawMessage // what the run was started with, e.g. {"order_id": 123}
+	saved    []store.Event   // the run's StepCompleted events, in order
+	cursor   int             // how many Step calls this execution has made so far
+	lastSeq  int             // highest event seq in the diary; next save is lastSeq+1
+	failures int             // failed attempts of the CURRENT step (StepFailed since the last StepCompleted)
 }
 
 // stepPayload is what a StepCompleted event stores: which step, and its result.
 type stepPayload struct {
 	Name   string          `json:"name"`
 	Result json.RawMessage `json:"result"`
+}
+
+// failPayload is what a StepFailed event stores: one failed attempt of a step.
+// It's a note for counting (and debugging), never replayed as a result.
+type failPayload struct {
+	Name    string `json:"name"`
+	Attempt int    `json:"attempt"` // 1 = the first try failed
+	Error   string `json:"error"`
 }
 
 // Resume loads a run's diary so its agent code can be executed (again).
@@ -72,6 +81,9 @@ func Resume(ctx context.Context, pool *pgxpool.Pool, runID int64) (*Run, error) 
 			r.Input = ev.Payload
 		case "StepCompleted":
 			r.saved = append(r.saved, ev)
+			r.failures = 0 // a new step starts with a clean count
+		case "StepFailed":
+			r.failures++ // not added to saved: replay matches finished steps only
 		}
 		r.lastSeq = ev.Seq
 	}
@@ -113,8 +125,8 @@ func Step[T any](ctx context.Context, r *Run, name string,
 		return zero, err
 	}
 
-	// Live: do the work for real. If it fails, nothing is saved, so the
-	// next execution will try this step again.
+	// Live: do the work for real. If it fails, no result is saved (only a
+	// StepFailed note), so the next execution will try this step again.
 	//
 	// The key is built ONLY from things every execution agrees on: the run id
 	// and this step's position. A crash before the save → the next execution
@@ -132,9 +144,9 @@ func Step[T any](ctx context.Context, r *Run, name string,
 		// OUR deadline hit, and the parent is fine (not a lost lease or
 		// Ctrl+C): say so clearly, keeping the work's own error too.
 		if errors.Is(workCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			return zero, fmt.Errorf("%w: step %q after %s: %w", ErrStepTimeout, name, cfg.timeout, err)
+			err = fmt.Errorf("%w: step %q after %s: %w", ErrStepTimeout, name, cfg.timeout, err)
 		}
-		return zero, err
+		return zero, r.recordFailure(ctx, name, err)
 	}
 
 	// ⚠️ Stage 1 gap: a crash HERE (work done, not yet saved) means the work
@@ -171,4 +183,27 @@ func replay[T any](r *Run, i int, name string) (T, error) {
 		return zero, fmt.Errorf("engine: step %q: decode saved result: %w", name, err)
 	}
 	return result, nil
+}
+
+// recordFailure writes a StepFailed note for a failed attempt, so the attempt
+// count survives crashes and worker changes (an in-memory counter wouldn't).
+// It returns the step's error, joined with the note's own error if that failed.
+//
+// Not recorded: a lost lease or shutdown (ctx pressed), which isn't the step's
+// fault, and a crash, which can't write anything. So the count can only be too
+// LOW (one extra retry at worst), never too high.
+func (r *Run) recordFailure(ctx context.Context, name string, stepErr error) error {
+	if ctx.Err() != nil {
+		return stepErr
+	}
+	attempt := r.failures + 1
+	seq := r.lastSeq + 1
+	if err := store.AppendEvent(ctx, r.pool, r.ID, r.fence, seq, "StepFailed",
+		failPayload{Name: name, Attempt: attempt, Error: stepErr.Error()}); err != nil {
+		// Keep both: the worker must still see ErrFenced (run isn't ours).
+		return fmt.Errorf("%w (recording the failure: %w)", stepErr, err)
+	}
+	r.lastSeq = seq
+	r.failures = attempt
+	return stepErr
 }
