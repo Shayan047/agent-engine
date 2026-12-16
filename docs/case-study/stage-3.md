@@ -356,7 +356,36 @@ one takes over.
   hidden by a shell pipe, both times because Docker wasn't running. The code was fine (re-run
   green afterwards); since then tests and commit are separate steps.
 
-## Cases covered so far
+## End-of-stage review (2026-12-16)
+
+Six mixed questions over the whole project:
+
+1. Append-only events vs a `current_step` column ⚠️: said the worker would only know the current
+   step. The bigger loss: replay needs each step's saved result, and a column has none.
+2. Split `Enqueue` into two saves ✅: a crash between them leaves an email for a step the diary
+   never saved (a ghost), and the "no ghost" invariant catches it. Not said: replay enqueues it
+   again, so the customer gets two different emails the receiver can't recognise as repeats.
+3. Network lost for 60 s in the middle of the refund (the whole stack) ✅: B takes over after the
+   lease, replays decide, gets the same refund from Stripe (key); A wakes up and is stopped by its
+   heartbeat or refused by the fence. 1 refund, 2 requests, refund saved by B, 1 email.
+4. 30-second walk-through of a run, naming the functions ❌: couldn't do it. "Who does what" has
+   been a weak spot since stage 1; Claude wrote a model answer into LEARNING.md.
+5. Postgres queue vs Kafka ⚠️: explained SKIP LOCKED well, but the main reason is one transaction
+   for the state and the work to do; with a separate queue that's two writes.
+6. 10 s lease, 2-minute LLM step, no heartbeats ✅: every takeover redoes the step and is taken over
+   again before it ends, so the run never finishes (not just wasted money).
+
+## Results
+
+- 9 chunks plus a flaky-test fix; full suite green; every new protection was broken on purpose
+  once and the test caught it (migration lock, SKIP LOCKED, lease expiry, "still mine" release,
+  claim check, heartbeat, run cancel, fence check, outbox claims).
+- Chaos with 3 workers, 30 runs, 7–11 random kills: money moved exactly 30 times every run (Stripe
+  called up to 32), no email lost, 0–1 duplicate emails; senders without claims → 57 duplicates.
+- Demos by hand: two workers sharing runs (2/2 in about 12 s), a takeover after Ctrl+C that
+  redid only the unsaved steps, and every email arriving twice before 3.8.
+
+## Cases covered
 
 - Several workers claiming at the same instant: every run goes to exactly one of them.
 - A worker stopped halfway through a claim doesn't hold up the others.
@@ -392,6 +421,11 @@ one takes over.
 - Everything listed as open at the end of stage 2, except the migration race.
 
 ## Weak areas: what I misunderstood → what made it click
+
+- **The full walk-through of a run (end-of-stage review).** I know each piece, but can't yet tell
+  the whole story with the right function at each step. Needs practice out loud.
+- **Why Postgres and not a queue.** I explained how SKIP LOCKED works instead of why one database
+  matters: one transaction for the state and the work to do.
 
 - **Why `duplicates ≤ kills`.** I knew we're at-least-once but not why `== 0` is a bad check: it
   would fail at random, and making it pass means mark-first, which loses emails. (3.9 Q1)
