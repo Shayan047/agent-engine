@@ -232,3 +232,55 @@ func TestStepKeyIsStable(t *testing.T) {
 	}
 	t.Logf("keys: %v", keys)
 }
+
+// A hung call (it only stops when told to) is cut off at the step's time limit:
+// Step returns ErrStepTimeout and saves nothing. The next execution redoes the
+// step with the SAME key, so Stripe could recognise the repeat.
+func TestStepTimeoutCutsOffHungWork(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pool := testPool(t)
+
+	runID, err := store.StartRun(ctx, pool, uniqueKey(t), "refund", map[string]int{"order_id": 123})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+
+	// Execution 1: Stripe hangs. Without a timeout this Step would never return.
+	r1, _ := Resume(ctx, pool, runID)
+	start := time.Now()
+	_, err = Step(ctx, r1, "refund", func(ctx context.Context, key string) (string, error) {
+		keys = append(keys, key)
+		<-ctx.Done() // hung: only the deadline ends it
+		return "", ctx.Err()
+	}, Timeout(100*time.Millisecond))
+	took := time.Since(start)
+	t.Logf("execution 1: %v (returned after %s)", err, took.Round(time.Millisecond))
+	if !errors.Is(err, ErrStepTimeout) {
+		t.Fatalf("execution 1: want ErrStepTimeout, got %v", err)
+	}
+	if took > 2*time.Second {
+		t.Fatalf("Step took %s: the timeout didn't cut the work off", took)
+	}
+	if history, _ := store.LoadHistory(ctx, pool, runID); len(history) != 1 {
+		t.Fatalf("want only RunStarted saved, got %d events", len(history))
+	}
+
+	// Execution 2: Stripe answers in time → the step is saved.
+	r2, _ := Resume(ctx, pool, runID)
+	got, err := Step(ctx, r2, "refund", func(ctx context.Context, key string) (string, error) {
+		keys = append(keys, key)
+		return "re_1", nil
+	}, Timeout(100*time.Millisecond))
+	if err != nil || got != "re_1" {
+		t.Fatalf("execution 2: got %q, %v", got, err)
+	}
+	t.Logf("keys sent to Stripe: %v", keys)
+	if keys[0] != keys[1] {
+		t.Fatalf("retry used a different key: %v", keys)
+	}
+	if history, _ := store.LoadHistory(ctx, pool, runID); len(history) != 2 {
+		t.Fatalf("want RunStarted + StepCompleted, got %d events", len(history))
+	}
+}

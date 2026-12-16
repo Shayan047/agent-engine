@@ -42,7 +42,8 @@ func Refund(o RefundOptions) engine.AgentFunc {
 			o.wait("asking the LLM")
 			fmt.Println("   🔴 LLM (fake) → \"approve\"")
 			return "approve", nil
-		})
+		}, engine.Timeout(3*time.Minute)) // LLM calls are slow but healthy: a bigger limit than Stripe's default
+
 		if err != nil {
 			return err
 		}

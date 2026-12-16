@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Shayan047/agent-engine/internal/store"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -16,6 +17,29 @@ import (
 // (e.g. a step was inserted while the run was halfway). Replaying on would hand
 // one step's saved result to a different step, so we stop instead.
 var ErrNonDeterminism = errors.New("engine: agent code does not match the run's history")
+
+// ErrStepTimeout means a step's work ran past its time limit. It's temporary:
+// nothing was saved, and the next execution redoes the step with the SAME key
+// (the call may have succeeded just before we gave up; the key makes that safe).
+var ErrStepTimeout = errors.New("engine: step timed out")
+
+// DefaultStepTimeout applies to every step that doesn't set its own. A timeout
+// is there to catch HUNG calls, not slow ones: give a step a limit well above
+// its slowest normal time (an LLM call may need minutes), or slow-but-healthy
+// calls get cut off and paid for again.
+const DefaultStepTimeout = 30 * time.Second
+
+// StepOption changes one Step call, e.g. engine.Timeout(3*time.Minute).
+type StepOption func(*stepConfig)
+
+type stepConfig struct {
+	timeout time.Duration
+}
+
+// Timeout sets this step's time limit instead of DefaultStepTimeout.
+func Timeout(d time.Duration) StepOption {
+	return func(c *stepConfig) { c.timeout = d }
+}
 
 // Run is ONE execution of an agent's code for a run. After a crash, a new
 // Run is made for the same run id; it starts from the top of the agent code.
@@ -63,11 +87,20 @@ func Resume(ctx context.Context, pool *pgxpool.Pool, runID int64) (*Run, error) 
 // work receives the step's idempotency key (e.g. "run42-step2"), to pass on
 // to any outside service that supports one (Stripe's Idempotency-Key).
 //
+// work gets a ctx that is cancelled after the step's timeout (opts), so a hung
+// call stops instead of holding the run's lease forever.
+//
 // (Go methods can't have type parameters, so this is a function taking r.)
-func Step[T any](ctx context.Context, r *Run, name string, work func(ctx context.Context, key string) (T, error)) (T, error) {
+func Step[T any](ctx context.Context, r *Run, name string,
+	work func(ctx context.Context, key string) (T, error), opts ...StepOption) (T, error) {
 	var zero T
 	i := r.cursor
 	r.cursor++
+
+	cfg := stepConfig{timeout: DefaultStepTimeout}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 
 	// Replay: this step already happened before the crash.
 	if i < len(r.saved) {
@@ -88,8 +121,19 @@ func Step[T any](ctx context.Context, r *Run, name string, work func(ctx context
 	// (any worker) redoes this step with the SAME key, so the outside world
 	// can recognise the repeat. A random id would be new each time: useless.
 	key := fmt.Sprintf("run%d-step%d", r.ID, i+1)
-	result, err := work(ctx, key)
+
+	// The work gets a child ctx that cancels itself at the deadline. That only
+	// stops work that listens to ctx (Go can't kill a goroutine): a client
+	// that ignores ctx still hangs.
+	workCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
+	result, err := work(workCtx, key)
+	cancel() // free the timer now; the save below must NOT use workCtx
 	if err != nil {
+		// OUR deadline hit, and the parent is fine (not a lost lease or
+		// Ctrl+C): say so clearly, keeping the work's own error too.
+		if errors.Is(workCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return zero, fmt.Errorf("%w: step %q after %s: %w", ErrStepTimeout, name, cfg.timeout, err)
+		}
 		return zero, err
 	}
 
