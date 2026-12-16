@@ -1,4 +1,4 @@
-// Package chaos kills the REAL worker process at random moments and checks
+// Package chaos kills REAL worker processes at random moments and checks
 // that nothing breaks. We don't choose where the crash lands: the dice do.
 package chaos
 
@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,9 +25,29 @@ import (
 )
 
 const (
-	numRuns  = 10
-	maxKills = 40 // then one calm worker finishes whatever is left
+	numRuns    = 30 // enough work that the crew is still busy while the kills land
+	numWorkers = 3  // running at the same time, sharing the runs and the outbox
+	maxKills   = 40 // then the crew finishes whatever is left in peace
 )
+
+// lockedBuffer collects the output of several worker processes at once:
+// each process's output is copied in by its own goroutine, so writes are locked.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func TestChaosKillWorker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -72,8 +93,9 @@ func TestChaosKillWorker(t *testing.T) {
 		}
 	}
 
-	// 3. Start the worker, kill it at a random moment, repeat.
-	var output bytes.Buffer // everything every worker printed
+	// 3. Start a crew of workers; every so often kill one at random and start
+	// a replacement.
+	var output lockedBuffer // everything every worker printed
 	startWorker := func() *exec.Cmd {
 		cmd := exec.Command(bin)
 		cmd.Env = append(os.Environ(),
@@ -96,20 +118,24 @@ func TestChaosKillWorker(t *testing.T) {
 		return completed == numRuns && unsent == 0
 	}
 
+	crew := make([]*exec.Cmd, numWorkers)
+	for i := range crew {
+		crew[i] = startWorker()
+	}
 	kills := 0
 	for kills < maxKills && !finished() {
-		cmd := startWorker()
 		time.Sleep(time.Duration(150+rand.IntN(450)) * time.Millisecond)
-		cmd.Process.Kill() // instant: no cleanup, open transactions abandoned
-		cmd.Wait()
+		i := rand.IntN(numWorkers)
+		crew[i].Process.Kill() // instant: no cleanup, open transactions abandoned
+		crew[i].Wait()
 		kills++
+		crew[i] = startWorker() // a replacement, with a new name (new pid)
 	}
-	// One calm worker finishes the rest (if the kills didn't leave anything).
-	if !finished() {
-		cmd := startWorker()
-		for !finished() && ctx.Err() == nil {
-			time.Sleep(100 * time.Millisecond)
-		}
+	// No more kills: the crew finishes whatever is left.
+	for !finished() && ctx.Err() == nil {
+		time.Sleep(100 * time.Millisecond)
+	}
+	for _, cmd := range crew {
 		cmd.Process.Kill()
 		cmd.Wait()
 	}
@@ -172,9 +198,19 @@ func TestChaosKillWorker(t *testing.T) {
 		t.Errorf("%d emails delivered for email steps that were never saved", ghosts)
 	}
 
-	// 5. Information: how often the outside world was called.
-	stripeCalls := strings.Count(output.String(), "🔴 Stripe")
-	t.Logf("%d kills · %d runs · Stripe called %d times, money moved %d times · "+
-		"emails queued %d, delivered %d (%d duplicates)",
-		kills, numRuns, stripeCalls, moneyMoved, emailsQueued, deliveries, deliveries-emailsQueued)
+	// Duplicates only from kills: a sender marks each email right after
+	// delivering it, so one kill can repeat at most the ONE email in flight.
+	// Senders that didn't claim would repeat EVERY email, kill or no kill.
+	if dup := deliveries - emailsQueued; dup > kills {
+		t.Errorf("%d duplicate emails for %d kills: more than the kills explain", dup, kills)
+	}
+
+	// 5. Information: how often the outside world was called, and how the
+	// work was shared out.
+	out := output.String()
+	stripeCalls := strings.Count(out, "🔴 Stripe")
+	t.Logf("%d workers at once · %d kills · %d runs · %d claims (%d takeovers or retries) · "+
+		"Stripe called %d times, money moved %d times · emails queued %d, delivered %d (%d duplicates)",
+		numWorkers, kills, numRuns, strings.Count(out, "claimed run"), strings.Count(out, "claimed run")-numRuns,
+		stripeCalls, moneyMoved, emailsQueued, deliveries, deliveries-emailsQueued)
 }
