@@ -317,8 +317,14 @@ func TestFailedAttemptsAreCounted(t *testing.T) {
 		if r.failures != want {
 			t.Fatalf("before attempt %d: Resume counted %d failures, want %d", want+1, r.failures, want)
 		}
-		if _, err := Step(ctx, r, "refund", refund(true)); !errors.Is(err, stripeDown) {
+		_, err := Step(ctx, r, "refund", refund(true))
+		if !errors.Is(err, stripeDown) {
 			t.Fatalf("attempt %d: want stripeDown, got %v", want+1, err)
+		}
+		// The attempt number travels up with the error (the worker's backoff reads it).
+		var se *StepError
+		if !errors.As(err, &se) || se.Attempt != want+1 {
+			t.Fatalf("want a StepError for attempt %d, got %v", want+1, err)
 		}
 	}
 

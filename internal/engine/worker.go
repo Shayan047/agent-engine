@@ -78,6 +78,7 @@ func work(ctx context.Context, pool *pgxpool.Pool, agents Registry, cfg WorkerCo
 	<-hbDone
 
 	retryAfter := time.Duration(0)
+	finished := true
 	switch {
 	case err == nil:
 		logf("worker %s: run %d completed", cfg.Name, run.ID)
@@ -91,17 +92,25 @@ func work(ctx context.Context, pool *pgxpool.Pool, agents Registry, cfg WorkerCo
 		// (our token is stale). Stop and move on; the release changes nothing.
 		logf("worker %s: stopped run %d, it belongs to another worker now", cfg.Name, run.ID)
 	default:
-		// Temporary: the run stays "running". Free it after a pause, so this
-		// worker moves on to other runs instead of hammering a broken one.
-		logf("worker %s: run %d: %v (will retry)", cfg.Name, run.ID, err)
-		retryAfter = cfg.PollEvery
+		// Temporary: the run stays "running". Free it after a pause that grows
+		// with every failed attempt (backoff + jitter). The pause is stored in
+		// the lease, in Postgres: this worker moves straight on to other runs,
+		// and a crash doesn't forget the wait.
+		attempt := 1 // a failure outside a step (e.g. loading the diary) counts as a first try
+		var se *StepError
+		if errors.As(err, &se) {
+			attempt = se.Attempt
+		}
+		retryAfter = backoff(cfg.PollEvery, attempt)
+		finished = false
+		logf("worker %s: run %d: %v (will retry in %s)", cfg.Name, run.ID, err, retryAfter.Round(time.Millisecond))
 	}
 	// WithoutCancel: still release on shutdown. If this fails, the lease
 	// simply expires on its own: slower, never wrong.
 	if err := store.ReleaseRun(context.WithoutCancel(ctx), pool, run.ID, cfg.Name, retryAfter); err != nil {
 		logf("worker %s: %v", cfg.Name, err)
 	}
-	return retryAfter == 0
+	return finished
 }
 
 // heartbeat extends the lease on a run every Lease/3 until ctx is cancelled

@@ -23,6 +23,21 @@ var ErrNonDeterminism = errors.New("engine: agent code does not match the run's 
 // (the call may have succeeded just before we gave up; the key makes that safe).
 var ErrStepTimeout = errors.New("engine: step timed out")
 
+// StepError is a failed attempt of a step, carrying its attempt number up to
+// the worker, which uses it to decide how long to wait before the next try.
+// Unwrap lets errors.Is still find the cause (ErrStepTimeout, ErrFenced, ...).
+type StepError struct {
+	Step    string
+	Attempt int // 1 = the first try failed
+	Err     error
+}
+
+func (e *StepError) Error() string {
+	return fmt.Sprintf("step %q, attempt %d: %v", e.Step, e.Attempt, e.Err)
+}
+
+func (e *StepError) Unwrap() error { return e.Err }
+
 // DefaultStepTimeout applies to every step that doesn't set its own. A timeout
 // is there to catch HUNG calls, not slow ones: give a step a limit well above
 // its slowest normal time (an LLM call may need minutes), or slow-but-healthy
@@ -187,7 +202,8 @@ func replay[T any](r *Run, i int, name string) (T, error) {
 
 // recordFailure writes a StepFailed note for a failed attempt, so the attempt
 // count survives crashes and worker changes (an in-memory counter wouldn't).
-// It returns the step's error, joined with the note's own error if that failed.
+// It returns a *StepError with the attempt number (joined with the note's own
+// error if that failed).
 //
 // Not recorded: a lost lease or shutdown (ctx pressed), which isn't the step's
 // fault, and a crash, which can't write anything. So the count can only be too
@@ -201,9 +217,10 @@ func (r *Run) recordFailure(ctx context.Context, name string, stepErr error) err
 	if err := store.AppendEvent(ctx, r.pool, r.ID, r.fence, seq, "StepFailed",
 		failPayload{Name: name, Attempt: attempt, Error: stepErr.Error()}); err != nil {
 		// Keep both: the worker must still see ErrFenced (run isn't ours).
-		return fmt.Errorf("%w (recording the failure: %w)", stepErr, err)
+		return &StepError{Step: name, Attempt: attempt,
+			Err: fmt.Errorf("%w (recording the failure: %w)", stepErr, err)}
 	}
 	r.lastSeq = seq
 	r.failures = attempt
-	return stepErr
+	return &StepError{Step: name, Attempt: attempt, Err: stepErr}
 }
