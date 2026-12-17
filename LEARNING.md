@@ -4,6 +4,7 @@
 - Stage: 4 — Retries, timeouts, durable timers, signals (started 2026-12-16; plan 4.1–4.12 OK'd)
 - Last: 4.3 backoff with jitter (911c64e), quiz taken 2026-12-17
 - Next: 4.4 retry limit (after N failed attempts the run is marked `failed` with the reason)
+- Next session FIRST: tell Shayan to reread his 4.3 quiz answers and the corrections (docs/case-study/stage-4.md → 4.3 Quiz; Weak spots L0: wait in the lease vs sleep, Postgres vs Kafka). He asked for this on 12-17 (tired that day). Then the usual warm-up, then 4.4
 
 ## Stage recaps
 **Stage 1 — Event log + replay (done 2026-12-07)**
