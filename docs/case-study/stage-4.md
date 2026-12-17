@@ -90,3 +90,35 @@ and wait for outside signals without holding a worker.
      and the retry limit never sees it. A real gap (poison run) left open.
   3. Review: save on `workCtx` at 2:59.9? ❌ "I forgot" (second miss in a row). Memory hook
      added: the timer is for the call, not for our save.
+
+### 4.3 Backoff with jitter — `911c64e`
+
+- **Claude built:** `backoff(base, attempt)` — full = base doubled per attempt, capped at 5 min;
+  wait = half fixed + a random amount up to the other half. A failed attempt returns a
+  `StepError` with its attempt number; `work` reads it with `errors.As` and releases the run
+  with `lease = now() + wait`. No sleep in the worker.
+- **What I asked:** "Where are we using randomness?" → only in the jitter, in the worker (not
+  agent code, so replay never sees it). "So the lease + wait is the randomness?" → no: the
+  doubling part is fixed, only the extra is random; the lease just stores the wait. "Why use
+  random?" → the thundering herd (1,000 runs that failed together retry together and knock a
+  recovering Stripe over again; stadium exits). Asked for an example table; then worked out
+  myself: "it's not doubling every time, the double is the threshold; with luck we can get the
+  full double" ✅ (the limit doubles; the wait lands in [full/2, full]).
+- **Tests:** no database needed. `TestBackoffDoublesAndCaps` (attempt 1: 0.5–1s … attempt
+  10+: 2m30s–5m) and `TestBackoffJitterSpreadsRetries` (1,000 runs on attempt 3 → 1,000
+  different waits, 2.002s–3.999s). Docker Desktop was off at first: every DB test failed with
+  "connection refused"; ran the suite again once it was up, all green.
+- **Predictions:** attempt 4 = 8s ⚠️ (that's the top: 4–8s); attempt 12 = 5 min ⚠️ (top of
+  2m30s–5m); 1,000 runs "on luck" ⚠️ (luck picks where in 2–4s, the range is fixed). I hadn't
+  seen the half-fixed part of the formula.
+- **Quiz:**
+  1. Why not `time.Sleep` 4 min in the worker? ⚠️ "The worker is stuck and useless" — missed
+     that the wait wouldn't be durable (a crash forgets it) and that the run stays claimed; many
+     failing runs → all workers asleep.
+  2. Stripe back at 10:00 after 12 failures, longest wait + no cap? ✅ 5 min; without the cap
+     up to ~34 min at attempt 12, and it keeps growing (days by attempt 20).
+  3. Review: Postgres queue vs Kafka ⚠️ "one place of truth, writes together" — the right idea,
+     but not the crash: save in Postgres → crash before publishing → run stuck; or publish
+     first → crash before the commit → work on a step that was never saved.
+- **Notes:** LEARNING.md passed 300 lines; the stage 3 topics were compressed (50 → 19
+  entries' worth of lines), why-we-chose and weak spots kept whole.
