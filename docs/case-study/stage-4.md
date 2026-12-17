@@ -80,4 +80,13 @@ and wait for outside signals without holding a worker.
   said there was no LLM step. Without it, my answer still had "email queued" (contradicting my
   own "no row") and RunCompleted (only Execute writes it). Re-answered right. Agreed rule: when
   a test runs only part of the agent, Claude says which steps exist and whether Execute runs.
-- **Stopped for the day** before the code review and quiz; the quiz is tomorrow's warm-up.
+- **Stopped for the day** before the code review and quiz; the quiz was the next day's warm-up.
+- **Quiz (2026-12-17):**
+  1. StepFailed events instead of an `attempts` column? ⚠️ "Our design is append-only": the
+     label, not the reason. A column must be reset after each successful step and keeps no
+     error history; events count per step for free and keep every error.
+  2. A step that crashes the worker every time, 50 crashes? ⚠️ Got "retried forever", but said
+     "we can't count failures yet". We can; a crash just writes nothing, so the count stays 0
+     and the retry limit never sees it. A real gap (poison run) left open.
+  3. Review: save on `workCtx` at 2:59.9? ❌ "I forgot" (second miss in a row). Memory hook
+     added: the timer is for the call, not for our save.
