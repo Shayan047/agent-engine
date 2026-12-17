@@ -120,5 +120,5 @@ and wait for outside signals without holding a worker.
   3. Review: Postgres queue vs Kafka ⚠️ "one place of truth, writes together" — the right idea,
      but not the crash: save in Postgres → crash before publishing → run stuck; or publish
      first → crash before the commit → work on a step that was never saved.
-- **Notes:** LEARNING.md passed 300 lines; the stage 3 topics were compressed (50 → 19
-  entries' worth of lines), why-we-chose and weak spots kept whole.
+- **Notes:** LEARNING.md passed 300 lines; the stage 3 topics were compressed (50 lines → 19),
+  why-we-chose and weak spots kept whole.
